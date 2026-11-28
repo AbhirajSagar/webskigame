@@ -920,6 +920,21 @@ export class PlayerController {
 
     this.camera.position.copy(this.position).add(this._smoothedHeadOffset);
 
+    // Enforce strict terrain & near-plane clearance so the camera never clips below rendered snow/rock
+    if (this.mode === 'ski' && this.terrainManager?.getSafeHeightAt) {
+      const camX = this.camera.position.x;
+      const camZ = this.camera.position.z;
+      const groundAtCam = this.terrainManager.getSafeHeightAt(camX, camZ);
+      const lookX = -Math.sin(this.yaw);
+      const lookZ = -Math.cos(this.yaw);
+      const groundAhead = this.terrainManager.getSafeHeightAt(camX + lookX * 0.28, camZ + lookZ * 0.28);
+      const minCamY = Math.max(groundAtCam + 0.52, groundAhead + 0.34);
+      if (this.camera.position.y < minCamY) {
+        this.camera.position.y = minCamY;
+        this._smoothedHeadOffset.y = Math.max(this._smoothedHeadOffset.y, minCamY - this.position.y);
+      }
+    }
+
     // 3. Camera Rotation
     // Yaw: turns left/right with mouse and keyboard carving
     // Pitch: tilts down/up (negative pitch tilts up, positive pitch tilts down)
@@ -962,15 +977,23 @@ export class PlayerController {
     const isAccelerating = this.keys.forward;
     const isBraking = false;
 
-    const currentGroundHeight = this.terrainManager.getHeightAt(this.position.x, this.position.z);
+    const getGround = (x, z) => this.terrainManager.getSafeHeightAt
+      ? this.terrainManager.getSafeHeightAt(x, z)
+      : this.terrainManager.getHeightAt(x, z);
+
+    const currentGroundHeight = getGround(this.position.x, this.position.z);
     const normal = this.terrainManager.getNormalAt(this.position.x, this.position.z, this._scratchGroundNorm);
     this._frameGroundY = currentGroundHeight;
     this._frameGroundNorm = normal;
 
     const prevX = this.position.x;
+    const prevY = this.position.y;
     const prevZ = this.position.z;
 
     if (this.isGrounded) {
+      if (this.position.y < currentGroundHeight) {
+        this.position.y = currentGroundHeight;
+      }
       this.airTime = 0.0;
       this._isManualJump = false;
 
@@ -1067,7 +1090,7 @@ export class PlayerController {
       // 4. Ground Contact & Slope Following
       const nextX = this.position.x + this.velocity.x * dt;
       const nextZ = this.position.z + this.velocity.z * dt;
-      const nextGroundHeight = this.terrainManager.getHeightAt(nextX, nextZ);
+      const nextGroundHeight = getGround(nextX, nextZ);
 
       const requiredSlopeVy = dt > 0.0001 ? (nextGroundHeight - this.position.y) / dt : 0;
 
@@ -1161,10 +1184,27 @@ export class PlayerController {
         }
       }
 
-      // Ground landing collision detection
-      const testGroundY = this.terrainManager.getHeightAt(this.position.x, this.position.z);
-      if (this.position.y <= testGroundY) {
-        this.position.y = testGroundY;
+      // Ground landing collision detection (with midpoint swept check to prevent crest tunneling)
+      const stepHoriz = Math.hypot(this.position.x - prevX, this.position.z - prevZ);
+      let landed = false;
+      let landY = getGround(this.position.x, this.position.z);
+
+      if (stepHoriz > 1.0) {
+        const midX = (prevX + this.position.x) * 0.5;
+        const midY = (prevY + this.position.y) * 0.5;
+        const midZ = (prevZ + this.position.z) * 0.5;
+        const midGroundY = getGround(midX, midZ);
+        if (midY <= midGroundY) {
+          this.position.x = midX;
+          this.position.z = midZ;
+          landY = midGroundY;
+          landed = true;
+        }
+      }
+
+      if (landed || this.position.y <= landY) {
+        this.position.y = landY;
+        this._frameGroundY = landY;
         this.isGrounded = true;
         this.airTime = 0.0;
         this._isManualJump = false;
@@ -1411,7 +1451,9 @@ export class PlayerController {
     }
 
     if (anyCollision && this.isGrounded) {
-      this.position.y = this.terrainManager.getHeightAt(this.position.x, this.position.z);
+      this.position.y = this.terrainManager.getSafeHeightAt
+        ? this.terrainManager.getSafeHeightAt(this.position.x, this.position.z)
+        : this.terrainManager.getHeightAt(this.position.x, this.position.z);
       this._frameGroundY = this.position.y;
     }
   }

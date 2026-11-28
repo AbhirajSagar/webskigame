@@ -706,10 +706,67 @@ export class TerrainManager {
   }
 
   /**
-   * Helper to query height at any world position
+   * Helper to query analytical height at any world position
    */
   getHeightAt(worldX, worldZ) {
     return this.heightmap.getHeight(worldX, worldZ);
+  }
+
+  /**
+   * Evaluates the exact rendered triangle height of the loaded TerrainChunk mesh at (worldX, worldZ).
+   * Eliminates chord-error sinking/clipping in concave bowls and valleys where piecewise-linear
+   * mesh triangles bridge above the analytical heightmap.
+   */
+  getMeshHeightAt(worldX, worldZ) {
+    const cx = Math.floor(worldX / this.chunkSize);
+    const cz = Math.floor(worldZ / this.chunkSize);
+    const chunk = this.loadedChunks.get(`${cx},${cz}`);
+    const posAttr = chunk?.mesh?.geometry?.attributes?.position;
+    const seg = chunk?.segments;
+    if (!posAttr || !seg) {
+      return this.heightmap.getHeight(worldX, worldZ);
+    }
+
+    const step = this.chunkSize / seg;
+    const localX = worldX - cx * this.chunkSize;
+    const localZ = worldZ - cz * this.chunkSize;
+
+    const fx = Math.max(0, Math.min(seg - 1e-6, localX / step));
+    const fz = Math.max(0, Math.min(seg - 1e-6, localZ / step));
+
+    const ix = Math.floor(fx);
+    const iz = Math.floor(fz);
+    const u = fx - ix;
+    const v = fz - iz;
+
+    const stride = seg + 1;
+    const arr = posAttr.array;
+
+    const idx00 = iz * stride + ix;
+    const idx10 = idx00 + 1;
+    const idx01 = idx00 + stride;
+    const idx11 = idx01 + 1;
+
+    const h00 = arr[idx00 * 3 + 1];
+    const h10 = arr[idx10 * 3 + 1];
+    const h01 = arr[idx01 * 3 + 1];
+    const h11 = arr[idx11 * 3 + 1];
+
+    // Matches THREE.PlaneGeometry triangle winding: (00, 01, 10) for u + v <= 1, else (01, 11, 10)
+    if (u + v <= 1.0) {
+      return h00 + u * (h10 - h00) + v * (h01 - h00);
+    }
+    return h11 + (1.0 - u) * (h01 - h11) + (1.0 - v) * (h10 - h11);
+  }
+
+  /**
+   * Returns the maximum of analytical and rendered mesh height at (worldX, worldZ)
+   * so neither the rider nor the camera can ever sink beneath visible terrain triangles.
+   */
+  getSafeHeightAt(worldX, worldZ) {
+    const analytical = this.heightmap.getHeight(worldX, worldZ);
+    const mesh = this.getMeshHeightAt(worldX, worldZ);
+    return mesh > analytical ? mesh : analytical;
   }
 
   /**
