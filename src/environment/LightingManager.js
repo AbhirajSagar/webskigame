@@ -68,11 +68,10 @@ export class LightingManager {
     this._sunOffset = new THREE.Vector3();
     this._forwardDir = new THREE.Vector3();
     this._shadowCenter = new THREE.Vector3();
-    this._shadowCoverage = 58;
-    this._shadowSnapStep = ((2 * this._shadowCoverage) / 1024) * 4;
+    this._shadowCoverage = 46;
+    this._shadowSnapStep = ((2 * this._shadowCoverage) / 512) * 8;
     this._lastShadowSnapX = Infinity;
     this._lastShadowSnapZ = Infinity;
-    this._shadowFrameCounter = 0;
     this._rebakeTimer = null;
 
     this._initLights();
@@ -119,16 +118,16 @@ export class LightingManager {
     this.dirLight = new THREE.DirectionalLight(this.state.directional.color, this.state.directional.intensity);
     this.dirLight.layers.enable(0);
     this.dirLight.shadow.camera.layers.set(0);
-    this.dirLight.shadow.mapSize.set(1024, 1024);
+    this.dirLight.shadow.mapSize.set(512, 512);
     this.dirLight.shadow.camera.near = 15;
     this.dirLight.shadow.camera.far = 650;
     this.dirLight.shadow.camera.left = -this._shadowCoverage;
     this.dirLight.shadow.camera.right = this._shadowCoverage;
     this.dirLight.shadow.camera.top = this._shadowCoverage;
     this.dirLight.shadow.camera.bottom = -this._shadowCoverage;
-    this.dirLight.shadow.bias = -0.0003;
-    this.dirLight.shadow.normalBias = 0.03;
-    this.dirLight.shadow.radius = 1.2;
+    this.dirLight.shadow.bias = -0.0005;
+    this.dirLight.shadow.normalBias = 0.04;
+    this.dirLight.shadow.radius = 1.0;
     this.dirLight.visible = false;
     this.scene.add(this.dirLight);
     this.scene.add(this.dirLight.target);
@@ -563,7 +562,9 @@ export class LightingManager {
           lakeNormalRipples: lake?.lakeNormalRipples ?? DEFAULT_LAKE_CONFIG.lakeNormalRipples,
         });
       }
-      if (matFactory.sharedDistantMaterial) {
+      if (matFactory.setDistantColor) {
+        matFactory.setDistantColor(snow.distantColor || snow.sunlitColor || '#dce5ed');
+      } else if (matFactory.sharedDistantMaterial) {
         matFactory.sharedDistantMaterial.color.set(snow.distantColor);
       }
     }
@@ -580,11 +581,9 @@ export class LightingManager {
     this._shadowCenter.x = Math.floor(this._shadowCenter.x / this._shadowSnapStep) * this._shadowSnapStep;
     this._shadowCenter.z = Math.floor(this._shadowCenter.z / this._shadowSnapStep) * this._shadowSnapStep;
 
-    this._shadowFrameCounter++;
     if (
       this._shadowCenter.x !== this._lastShadowSnapX ||
-      this._shadowCenter.z !== this._lastShadowSnapZ ||
-      (this._shadowFrameCounter % 6) === 0
+      this._shadowCenter.z !== this._lastShadowSnapZ
     ) {
       this._lastShadowSnapX = this._shadowCenter.x;
       this._lastShadowSnapZ = this._shadowCenter.z;

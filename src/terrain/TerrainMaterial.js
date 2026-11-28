@@ -105,6 +105,7 @@ export class TerrainMaterialFactory {
 
     this.snowConfig = { ...DEFAULT_SNOW_CONFIG };
     this.lakeConfig = { ...DEFAULT_LAKE_CONFIG };
+    this.distantColor = new THREE.Color(0xdce5ed);
 
     // Dynamic Shader Uniforms
     this.uniforms = {
@@ -162,7 +163,7 @@ export class TerrainMaterialFactory {
       metalness: 0.04,
       envMapIntensity: 0.72,
       flatShading: false,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     });
 
     this.sharedMaterial.onBeforeCompile = (shader) => {
@@ -849,18 +850,28 @@ export class TerrainMaterialFactory {
     return this.sharedMaterial;
   }
 
+  setDistantColor(color) {
+    if (!color) return;
+    this.distantColor.set(color);
+    if (this.sharedDistantMaterial) {
+      this.sharedDistantMaterial.color.set(color);
+    }
+  }
+
   /**
-   * Ultra-lightweight material for distant terrain chunks (> 90m).
-   * Bypasses heavy triplanar sampling, domain warping, and Voronoi glints.
+   * Ultra-lightweight material for distant terrain chunks (> 125m).
+   * Bypasses heavy triplanar sampling, domain warping, and snow normal layers.
    * Delivers a 10x fragment shader speedup with zero texture fetches.
    */
   getDistantMaterial() {
     if (!this.sharedDistantMaterial) {
       this.sharedDistantMaterial = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0xdce5ed),
+        color: this.distantColor.clone(),
         roughness: 0.90,
         metalness: 0.02,
+        envMapIntensity: 0.45,
         flatShading: false,
+        side: THREE.FrontSide,
       });
     }
     return this.sharedDistantMaterial;

@@ -100,6 +100,7 @@ export class SpeedEffects {
 
     this.streakMesh = new THREE.LineSegments(geometry, this.streakMaterial);
     this.streakMesh.frustumCulled = false;
+    this.streakMesh.visible = false;
     this.streakMesh.layers.set(0);
     this.streakGroup.add(this.streakMesh);
 
@@ -179,6 +180,7 @@ export class SpeedEffects {
     const geometry = new THREE.PlaneGeometry(2, 2);
     this.vignetteMesh = new THREE.Mesh(geometry, material);
     this.vignetteMesh.frustumCulled = false;
+    this.vignetteMesh.visible = false;
     this.vignetteMesh.layers.set(0);
 
     this.streakGroup.add(this.vignetteMesh);
@@ -356,8 +358,12 @@ export class SpeedEffects {
     // 1. Update Speed Streaks
     this._updateSpeedStreaks(dt);
 
-    // 2. Update Aerodynamic Vignette
-    if (this.vignetteUniforms) {
+    // 2. Update Aerodynamic Vignette (skip full-screen quad draw call when idle/slow)
+    const vignetteVisible = this.speedRatio > 0.001;
+    if (this.vignetteMesh && this.vignetteMesh.visible !== vignetteVisible) {
+      this.vignetteMesh.visible = vignetteVisible;
+    }
+    if (vignetteVisible && this.vignetteUniforms) {
       this.vignetteUniforms.uSpeedRatio.value = this.speedRatio;
       this.vignetteUniforms.uTime.value = elapsedTime;
       this.vignetteUniforms.uAspect.value = this.camera?.aspect || (window.innerWidth / window.innerHeight);
@@ -383,7 +389,11 @@ export class SpeedEffects {
     const targetOpacity = ratio <= 0.01 ? 0.0 : Math.min(0.85, ratio * 1.15);
     this.streakMaterial.opacity = THREE.MathUtils.damp(this.streakMaterial.opacity, targetOpacity, 6.0, dt);
 
-    if (this.streakMaterial.opacity <= 0.001) {
+    const streaksVisible = this.streakMaterial.opacity > 0.001;
+    if (this.streakMesh && this.streakMesh.visible !== streaksVisible) {
+      this.streakMesh.visible = streaksVisible;
+    }
+    if (!streaksVisible) {
       return;
     }
 

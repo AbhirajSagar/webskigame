@@ -373,8 +373,8 @@ export class TerrainManager {
   getChunkSegmentsForDistSq(distSq = 0, currentSegments = null) {
     if (currentSegments === null || currentSegments === undefined) {
       if (distSq <= 2) return this.chunkSegments;
-      if (distSq <= 5) return 10;
-      if (distSq <= 10) return 6;
+      if (distSq <= 5) return 8;
+      if (distSq <= 10) return 5;
       return 4;
     }
 
@@ -382,26 +382,26 @@ export class TerrainManager {
     if (currentSegments >= this.chunkSegments) {
       // Currently at full res: stay at full res until distSq >= 5 (keeps distSq=4 in hysteresis buffer)
       if (distSq <= 4) return this.chunkSegments;
-      if (distSq <= 5) return 10;
-      if (distSq <= 10) return 6;
+      if (distSq <= 5) return 8;
+      if (distSq <= 10) return 5;
       return 4;
-    } else if (currentSegments >= 10) {
-      // Currently at 10
+    } else if (currentSegments >= 8) {
+      // Currently at 8
       if (distSq <= 2) return this.chunkSegments; // Upgrade to full res only when close
-      if (distSq <= 8) return 10; // Stay at 10 until distSq >= 9
-      if (distSq <= 10) return 6;
+      if (distSq <= 8) return 8; // Stay at 8 until distSq >= 9
+      if (distSq <= 10) return 5;
       return 4;
-    } else if (currentSegments >= 6) {
-      // Currently at 6
+    } else if (currentSegments >= 5) {
+      // Currently at 5
       if (distSq <= 2) return this.chunkSegments;
-      if (distSq <= 5) return 10; // Upgrade to 10
-      if (distSq <= 13) return 6; // Stay at 6 until distSq >= 16
+      if (distSq <= 5) return 8; // Upgrade to 8
+      if (distSq <= 13) return 5; // Stay at 5 until distSq >= 16
       return 4;
     } else {
       // Currently at 4
       if (distSq <= 2) return this.chunkSegments;
-      if (distSq <= 5) return 10;
-      if (distSq <= 10) return 6; // Upgrade to 6
+      if (distSq <= 5) return 8;
+      if (distSq <= 10) return 5; // Upgrade to 5
       return 4; // Stay at 4
     }
   }

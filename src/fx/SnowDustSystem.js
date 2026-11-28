@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const MAX_SNOW_DUST_PARTICLES = 280;
+const MAX_SNOW_DUST_PARTICLES = 180;
 
 /**
  * SnowDustSystem

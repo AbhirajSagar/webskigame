@@ -78,13 +78,6 @@ export class SnowfallSystem {
         varying float vAlpha;
 
         void main() {
-          if (aSeed > uDensity) {
-            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-            gl_PointSize = 0.0;
-            vAlpha = 0.0;
-            return;
-          }
-
           vec3 p = position;
           float speedScale = 0.75 + aSeed * 0.5;
           p.y -= uTime * uFallSpeed * speedScale;
@@ -134,6 +127,7 @@ export class SnowfallSystem {
     });
 
     this.geometry = geometry;
+    this.geometry.setDrawRange(0, Math.round(this.count * this.density));
     this.points = new THREE.Points(this.geometry, this.material);
     this.points.name = 'SnowfallSystem';
     this.points.layers.set(0);
@@ -150,7 +144,11 @@ export class SnowfallSystem {
     if (this.points) {
       this.points.visible = this.enabled;
     }
-    if (cfg.density !== undefined) this.uniforms.uDensity.value = Math.max(0, Math.min(1, Number(cfg.density)));
+    if (cfg.density !== undefined) {
+      const clampedDensity = Math.max(0, Math.min(1, Number(cfg.density)));
+      this.uniforms.uDensity.value = clampedDensity;
+      this.geometry?.setDrawRange(0, Math.round(this.count * clampedDensity));
+    }
     if (cfg.speed !== undefined) this.uniforms.uFallSpeed.value = Number(cfg.speed);
     if (cfg.size !== undefined) this.uniforms.uSize.value = Number(cfg.size);
     if (cfg.opacity !== undefined) this.uniforms.uOpacity.value = Number(cfg.opacity);

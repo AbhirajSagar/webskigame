@@ -58,7 +58,7 @@ const worldCamera = new THREE.PerspectiveCamera(
   BASE_FOV,
   window.innerWidth / window.innerHeight,
   0.5,
-  2500
+  1400
 );
 worldCamera.layers.set(0);
 
@@ -78,7 +78,7 @@ const camera = worldCamera;
 const canvas = document.querySelector('#webgl');
 const renderer = new THREE.WebGLRenderer({
   canvas,
-  antialias: true,
+  antialias: false, // Disabled MSAA for high-FPS fillrate (100+ FPS gameplay & capture)
   powerPreference: 'high-performance',
   preserveDrawingBuffer: false, // Zero-copy swapchain flipping for maximum GPU throughput
 });
@@ -94,8 +94,8 @@ function resizeViewport() {
   characterCamera.updateProjectionMatrix();
 
   renderer.setSize(width, height);
-  // Clamping pixel ratio to 1.25 preserves crisp edges while keeping fragment fillrate high on HiDPI displays
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
+  // Cap pixel ratio at 1.0 to eliminate HiDPI fragment fillrate bottlenecks at 100+ FPS
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0));
 }
 
 resizeViewport();
@@ -110,12 +110,12 @@ renderer.shadowMap.enabled = false;
 // --- Modular Procedural Terrain System with Mountains and Rock Texturing ---
 const terrainManager = new TerrainManager(scene, {
   chunkSize: 128,        // Expanded chunk size for alpine terrain scale
-  chunkSegments: 18,     // Smooth high-fidelity close resolution with lower vertex overhead
+  chunkSegments: 16,     // Smooth close resolution with lower vertex & noise build overhead
   renderDistance: 2,     // 256m chunk radius (~13 chunks) for high-FPS gameplay
   maxViewDistance: 235,  // Cull distant trees matching reduced render distance
-  treeGridStep: 12.5,    // Lush alpine conifer spacing with reduced overdraw
-  treeDensity: 0.68,     // Lush alpine forest density
-  treeShadowRange: 28,   // Proximity shadow range for real-time conifer shadows
+  treeGridStep: 13.5,    // Lush alpine conifer spacing with reduced overdraw
+  treeDensity: 0.66,     // Lush alpine forest density
+  treeShadowRange: 18,   // Tight proximity shadow range for high-FPS conifer shadows
   maxBuildsPerFrame: 1,  // Smooth chunk streaming
   seed: Math.random() * 10000, // Randomized terrain generation seed
   treeModel: '/models/Pine_4m.glb', // Populate world with authentic Pine 4m conifer trees
@@ -127,8 +127,8 @@ const player = new PlayerController(worldCamera, canvas, terrainManager, scene, 
 
 // --- Alpine Volumetric Particle Cloud System (toggled per preset) ---
 const cloudSystem = new CloudSystem(scene, {
-  clusterCount: 56,
-  particlesPerCluster: 18,
+  clusterCount: 36,
+  particlesPerCluster: 10,
   wrapRadius: 1050,
   windSpeed: new THREE.Vector3(3.2, 0.0, 1.6),
   fogColor,
@@ -144,7 +144,7 @@ const speedEffects = new SpeedEffects(worldCamera, scene, { muted: true });
 
 // --- Optical Sun Lens Flare & Atmospheric Snowfall Particles (configured per atmosphere) ---
 const sunLensFlare = new SunLensFlare(scene, new THREE.Vector3(1, 1, 1), { intensity: 0.55, enabled: false });
-const snowfallSystem = new SnowfallSystem(scene);
+const snowfallSystem = new SnowfallSystem(scene, { count: 900 });
 
 // --- Lighting & Preset Manager ---
 const lightingManager = new LightingManager({

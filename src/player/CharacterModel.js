@@ -11,7 +11,7 @@ const _scratchSprayPos = new THREE.Vector3();
 const _scratchSprayVel = new THREE.Vector3();
 
 // Snow spray particle capacity
-const MAX_SPRAY_PARTICLES = 240;
+const MAX_SPRAY_PARTICLES = 120;
 
 // Transparent 1x1 PNG data URI used to safely intercept missing external author textures
 const DUMMY_PNG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
@@ -230,8 +230,8 @@ export class CharacterModel {
 
       this.character.traverse((child) => {
         if (child.isMesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
+          child.castShadow = false;
+          child.receiveShadow = false;
 
           if (child.material) {
             const mats = Array.isArray(child.material) ? child.material : [child.material];
@@ -334,8 +334,8 @@ export class CharacterModel {
 
       this.board.traverse((child) => {
         if (child.isMesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
+          child.castShadow = false;
+          child.receiveShadow = false;
 
           if (child.material) {
             const mats = Array.isArray(child.material) ? child.material : [child.material];

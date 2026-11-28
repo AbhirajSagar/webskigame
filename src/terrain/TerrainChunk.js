@@ -402,13 +402,26 @@ export class TerrainChunk {
       return;
     }
 
-    // --- 1. Terrain Mesh Visibility (Frustum + Horizon Fog Distance Culling) ---
+    // --- 1. Terrain Mesh Visibility & Distant Shader LOD (Frustum + Horizon Fog Distance Culling) ---
     if (this.mesh) {
       const terrainInView = cameraFrustum
         ? (this.terrainBounds ? cameraFrustum.intersectsBox(this.terrainBounds) : true)
         : true;
       if (this.mesh.visible !== terrainInView) {
         this.mesh.visible = terrainInView;
+      }
+      if (terrainInView && this.materialFactory) {
+        const isDistant = distSq > 125 * 125;
+        const targetMat = isDistant
+          ? this.materialFactory.getDistantMaterial()
+          : this.materialFactory.getMaterial();
+        if (this.mesh.material !== targetMat) {
+          this.mesh.material = targetMat;
+        }
+        const wantReceiveShadow = !isDistant;
+        if (this.mesh.receiveShadow !== wantReceiveShadow) {
+          this.mesh.receiveShadow = wantReceiveShadow;
+        }
       }
     }
 
@@ -425,13 +438,13 @@ export class TerrainChunk {
       cameraFrustum ? (this.shadowCasterBounds ? cameraFrustum.intersectsBox(this.shadowCasterBounds) : true) : true
     );
 
-    // --- 3. Tree LOD Selection with Hysteresis (Full 3D <= 90m, Impostor > 105m) ---
+    // --- 3. Tree LOD Selection with Hysteresis (Full 3D <= 65m, Impostor > 78m) ---
     let targetLOD = this.activeTreeLOD;
     if (this.activeTreeLOD === null) {
-      targetLOD = distSq <= 90 * 90 ? 0 : 1;
-    } else if (this.activeTreeLOD === 0 && distSq > 105 * 105) {
+      targetLOD = distSq <= 65 * 65 ? 0 : 1;
+    } else if (this.activeTreeLOD === 0 && distSq > 78 * 78) {
       targetLOD = 1;
-    } else if (this.activeTreeLOD === 1 && distSq <= 90 * 90) {
+    } else if (this.activeTreeLOD === 1 && distSq <= 65 * 65) {
       targetLOD = 0;
     }
 
