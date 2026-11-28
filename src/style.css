@@ -1033,42 +1033,4 @@ textarea {
   color: #fca5a5;
 }
 
-/* Backdrop-free floating lyrics randomly placed at left / center / right over canvas */
-.lyrics-floating-text {
-  position: fixed;
-  z-index: 99970;
-  max-width: min(44vw, 520px);
-  font-family: var(--font-display);
-  font-size: clamp(22px, 2.7vw, 34px);
-  font-weight: 800;
-  line-height: 1.18;
-  letter-spacing: 0.01em;
-  color: #ffffff;
-  text-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.78),
-    0 0 2px rgba(0, 0, 0, 0.9);
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-.lyrics-floating-text[data-side="center"] {
-  max-width: min(68vw, 760px);
-}
-
-.lyrics-floating-text.is-entering {
-  animation: lyricDriftIn 0.28s ease-out;
-}
-
-@keyframes lyricDriftIn {
-  from {
-    opacity: 0;
-    filter: blur(2px);
-  }
-  to {
-    opacity: 1;
-    filter: blur(0);
-  }
-}
-
 
