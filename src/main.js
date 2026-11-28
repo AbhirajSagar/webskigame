@@ -223,13 +223,8 @@ const atmosphereEditor = new AtmosphereEditorUI({
   },
 });
 
-// --- Soundtrack & .lrc Synchronized 3D Lyrics Player ---
-const musicPlayer = new MusicLyricsPlayer({
-  scene,
-  camera: worldCamera,
-  terrainManager,
-  player,
-});
+// --- Soundtrack & .lrc Synchronized Lyrics Player ---
+const musicPlayer = new MusicLyricsPlayer();
 loadingOverlay.attachMusicPlayer(musicPlayer);
 
 // Launch downhill ski run with the user's chosen lighting preset
@@ -306,7 +301,7 @@ function animate() {
   }
   snowfallSystem.update(elapsedTime, worldCamera.position);
   sunLensFlare.update(delta, worldCamera, terrainManager);
-  musicPlayer.update(delta, elapsedTime);
+  musicPlayer.update();
 
   // 5. Two-Camera Composite Render:
   // Pass 1: Render world (terrain, trees, shadows, environment) with worldCamera
