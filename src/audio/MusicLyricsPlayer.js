@@ -4,14 +4,13 @@ import { parseLrc, findActiveLyric } from './LrcParser.js';
 const SIDE_MODES = ['left', 'center', 'right'];
 const CANVAS_WIDTH = 1024;
 const CANVAS_HEIGHT = 320;
-const WORLD_WIDTH = 11.2;
+const WORLD_WIDTH = 6.8;
 const WORLD_HEIGHT = WORLD_WIDTH * (CANVAS_HEIGHT / CANVAS_WIDTH);
 const DEPTH_LAYER_COUNT = 3;
 
 const _scratchFwd = new THREE.Vector3();
 const _scratchRight = new THREE.Vector3();
 const _scratchLookAt = new THREE.Vector3();
-const _scratchTargetPos = new THREE.Vector3();
 
 /**
  * MusicLyricsPlayer
@@ -50,12 +49,7 @@ export class MusicLyricsPlayer {
 
     // 3D lyric world state
     this._worldPos = new THREE.Vector3();
-    this._driftDir = new THREE.Vector3(0, 0, -1);
-    this._hoverHeight = 3.0;
     this._enterProgress = 1.0;
-    this._enterTiltSign = 1;
-    this._activeSide = 'center';
-    this._phase = 0;
 
     this._init3DText();
   }
@@ -377,12 +371,11 @@ export class MusicLyricsPlayer {
   }
 
   _spawnLyricInWorld(text) {
-    if (!this.camera) return;
+    if (!this.camera || !this.group) return;
 
     const candidates = SIDE_MODES.filter((s) => s !== this._lastSide);
     const side = candidates[Math.floor(Math.random() * candidates.length)] || 'center';
     this._lastSide = side;
-    this._activeSide = side;
 
     this._renderTextToCanvas(text, side);
 
@@ -395,97 +388,59 @@ export class MusicLyricsPlayer {
     }
     _scratchRight.set(-_scratchFwd.z, 0, _scratchFwd.x).normalize();
 
-    this._driftDir.copy(_scratchFwd);
-
     const speed = this.player?.speed || 0;
-    const spawnDist = Math.min(40, Math.max(22, 22 + speed * 0.34));
-    const aspectScale = Math.min(1.0, Math.max(0.42, (this.camera.aspect || 1.0) * 0.92));
+    const spawnDist = Math.min(20, Math.max(11, 11 + speed * 0.22));
+    const aspectScale = Math.min(1.0, Math.max(0.45, (this.camera.aspect || 1.0) * 0.9));
 
     let lateralOffset = 0;
-    let hoverOffset = 3.2;
+    let hoverOffset = 2.6;
 
     if (side === 'left') {
-      lateralOffset = -(4.4 + Math.random() * 2.4) * aspectScale;
-      hoverOffset = 2.0 + Math.random() * 1.6;
-      this._enterTiltSign = 1;
+      lateralOffset = -(2.4 + Math.random() * 1.4) * aspectScale;
+      hoverOffset = 1.7 + Math.random() * 1.0;
     } else if (side === 'right') {
-      lateralOffset = (4.4 + Math.random() * 2.4) * aspectScale;
-      hoverOffset = 2.0 + Math.random() * 1.6;
-      this._enterTiltSign = -1;
+      lateralOffset = (2.4 + Math.random() * 1.4) * aspectScale;
+      hoverOffset = 1.7 + Math.random() * 1.0;
     } else {
-      lateralOffset = (Math.random() - 0.5) * 2.2 * aspectScale;
-      hoverOffset = 4.6 + Math.random() * 1.8;
-      this._enterTiltSign = Math.random() < 0.5 ? 1 : -1;
+      lateralOffset = (Math.random() - 0.5) * 1.2 * aspectScale;
+      hoverOffset = 3.2 + Math.random() * 1.1;
     }
 
     const wx = this.camera.position.x + _scratchFwd.x * spawnDist + _scratchRight.x * lateralOffset;
     const wz = this.camera.position.z + _scratchFwd.z * spawnDist + _scratchRight.z * lateralOffset;
 
     const terrainY = this._getSurfaceHeight(wx, wz);
-    const baseY = Math.max(terrainY, this.camera.position.y - 1.5);
+    const baseY = Math.max(terrainY, this.camera.position.y - 1.4);
 
-    this._hoverHeight = hoverOffset;
     this._worldPos.set(wx, baseY + hoverOffset, wz);
+    this.group.position.copy(this._worldPos);
+
+    // Lock orientation facing the player's approach angle at spawn and stay stationary in world space
+    _scratchLookAt.set(
+      this.camera.position.x,
+      this._worldPos.y + (this.camera.position.y - this._worldPos.y) * 0.3,
+      this.camera.position.z
+    );
+    this.group.lookAt(_scratchLookAt);
+
     this._enterProgress = 0.0;
-    this._phase = Math.random() * Math.PI * 2;
   }
 
-  _update3DTransform(dt, elapsedTime) {
-    if (!this.camera || !this.group) return;
+  _update3DTransform(dt) {
+    if (!this.group) return;
 
     const safeDt = Math.min(0.05, Math.max(0.001, dt || 0.016));
-    const speed = this.player?.speed || 0;
-
-    // Gentle downhill world drift so high-speed runs glide alongside the 3D text with natural parallax
-    if (speed > 2.0) {
-      const driftSpeed = speed * 0.68;
-      this._worldPos.addScaledVector(this._driftDir, driftSpeed * safeDt);
+    if (this._enterProgress < 1.0) {
+      this._enterProgress = Math.min(1.0, this._enterProgress + safeDt / 0.22);
     }
 
-    // Keep text cleanly ahead of the camera and prevent flying through it or losing it too far downslope
-    this.camera.getWorldDirection(_scratchFwd);
-    _scratchFwd.y = 0;
-    if (_scratchFwd.lengthSq() > 1e-4) {
-      _scratchFwd.normalize();
-      const dx = this._worldPos.x - this.camera.position.x;
-      const dz = this._worldPos.z - this.camera.position.z;
-      const forwardDist = dx * _scratchFwd.x + dz * _scratchFwd.z;
-      if (forwardDist < 14.0) {
-        this._worldPos.addScaledVector(_scratchFwd, 14.0 - forwardDist);
-      } else if (forwardDist > 44.0) {
-        this._worldPos.addScaledVector(_scratchFwd, 44.0 - forwardDist);
-      }
-    }
-
-    // Smoothly hug terrain contour ahead so lyrics never clip into ridges or slopes
-    const terrainY = this._getSurfaceHeight(this._worldPos.x, this._worldPos.z);
-    const minClearY = Math.max(terrainY + 1.8, this.camera.position.y - 1.5 + this._hoverHeight * 0.7);
-    const targetY = Math.max(minClearY, terrainY + this._hoverHeight);
-    this._worldPos.y = THREE.MathUtils.damp(this._worldPos.y, targetY, 6.0, safeDt);
-
-    // Subtle organic hover bob in 3D space
-    const bob = Math.sin((elapsedTime || 0) * 2.4 + this._phase) * 0.14;
-
-    // Entrance fade + 3D scale/yaw settle
-    this._enterProgress = Math.min(1.0, this._enterProgress + safeDt / 0.26);
     const ease = 1.0 - Math.pow(1.0 - this._enterProgress, 3);
+    this.group.scale.setScalar(0.88 + 0.12 * ease);
 
-    const dist = this.camera.position.distanceTo(this._worldPos);
-    const distScale = THREE.MathUtils.clamp(dist / 25.0, 0.72, 1.55) * (0.82 + 0.18 * ease);
-
-    this.group.position.set(this._worldPos.x, this._worldPos.y + bob, this._worldPos.z);
-    this.group.scale.setScalar(distScale);
-
-    // Face camera upright to the world horizon (maintains 3D parallax when rider carves/rolls)
-    _scratchLookAt.set(this.camera.position.x, this.group.position.y + (this.camera.position.y - this.group.position.y) * 0.35, this.camera.position.z);
-    this.group.lookAt(_scratchLookAt);
-    this.group.rotateY((1.0 - ease) * 0.22 * this._enterTiltSign);
-
-    const alpha = ease;
-    this.frontMaterial.opacity = alpha;
+    this.frontMaterial.opacity = ease;
     for (let i = 0; i < this.depthLayers.length; i++) {
       const layer = this.depthLayers[i];
-      layer.mat.opacity = layer.baseOpacity * alpha;
+      layer.mat.opacity = layer.baseOpacity * ease;
     }
   }
 
@@ -523,7 +478,7 @@ export class MusicLyricsPlayer {
 
     if (this.group) {
       this.group.visible = true;
-      this._update3DTransform(dt, elapsedTime);
+      this._update3DTransform(dt);
     }
   }
 
