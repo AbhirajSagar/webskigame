@@ -52,6 +52,8 @@ export class LoadingOverlay {
     this._createCallbacks = [];
     this._presetButtons = [];
     this._musicPlayer = null;
+    this._isLoadingTrack = false;
+    this._loadAbortController = null;
 
     this.renderPresets();
     this._initCreateButton();
@@ -187,6 +189,8 @@ export class LoadingOverlay {
     this._startBtn.addEventListener('click', async (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (this._isLoadingTrack) return;
+
       const tracks = this._getAvailableTracks();
       const selected = tracks.find((t, idx) => (t.id || String(idx)) === this._selectedTrackId);
       if (!selected) {
@@ -196,10 +200,64 @@ export class LoadingOverlay {
       }
 
       if (this._musicPlayer) {
-        const loadPromise = this._musicPlayer.loadTrack(selected);
-        // Arm synchronously inside click gesture right after audio.src is assigned
-        this._musicPlayer.armForLanding();
-        await loadPromise;
+        this._isLoadingTrack = true;
+        const abortController = new AbortController();
+        this._loadAbortController = abortController;
+        this._setTrackLoadingUI(true);
+
+        // Unlock HTMLAudioElement synchronously inside the click gesture before awaiting network/cache
+        this._musicPlayer.unlockForGesture();
+
+        try {
+          await this._musicPlayer.loadTrack(selected, {
+            signal: abortController.signal,
+            onProgress: ({ phase, ratio, loadedBytes, totalBytes }) => {
+              if (abortController.signal.aborted) return;
+              if (phase === 'cached') {
+                this._dialogStatus.textContent = 'Track cached. Preparing playback…';
+                this._dialogStatus.className = 'mpd-status is-ok';
+                return;
+              }
+              if (phase === 'downloading') {
+                const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+                if (ratio !== null && totalBytes > 0) {
+                  const pct = Math.round(ratio * 100);
+                  const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+                  this._startBtn.textContent = `Caching… ${pct}%`;
+                  this._dialogStatus.textContent = `Caching song… ${pct}% (${loadedMb} / ${totalMb} MB)`;
+                } else {
+                  this._startBtn.textContent = 'Caching…';
+                  this._dialogStatus.textContent = `Caching song… ${loadedMb} MB`;
+                }
+                this._dialogStatus.className = 'mpd-status';
+              } else if (phase === 'preparing') {
+                this._startBtn.textContent = 'Preparing…';
+                this._dialogStatus.textContent = 'Verifying audio buffer…';
+                this._dialogStatus.className = 'mpd-status';
+              } else if (phase === 'ready') {
+                this._dialogStatus.textContent = 'Track ready!';
+                this._dialogStatus.className = 'mpd-status is-ok';
+              }
+            },
+          });
+
+          if (abortController.signal.aborted) return;
+          this._musicPlayer.armForLanding();
+        } catch (err) {
+          if (err?.name === 'AbortError' || abortController.signal.aborted) {
+            return;
+          }
+          console.error('Failed to cache/load track:', err);
+          this._dialogStatus.textContent = err?.message || 'Failed to load track. Please try again.';
+          this._dialogStatus.className = 'mpd-status is-err';
+          return;
+        } finally {
+          if (this._loadAbortController === abortController) {
+            this._loadAbortController = null;
+          }
+          this._isLoadingTrack = false;
+          this._setTrackLoadingUI(false);
+        }
       }
 
       this._launchSelection(this._pendingPresetId, {
@@ -212,7 +270,10 @@ export class LoadingOverlay {
     backStepBtn.type = 'button';
     backStepBtn.className = 'mpd-btn mpd-btn-secondary';
     backStepBtn.textContent = 'Back';
-    backStepBtn.addEventListener('click', () => this._showTrackPicker(false));
+    backStepBtn.addEventListener('click', () => {
+      this._cancelTrackLoad();
+      this._showTrackPicker(false);
+    });
 
     actionsRow.append(this._startBtn, backStepBtn);
     this._fieldsWrap.append(listLabel, this._trackListEl, this._dialogStatus, actionsRow);
@@ -273,6 +334,7 @@ export class LoadingOverlay {
       item.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (this._isLoadingTrack) return;
         this._selectedTrackId = trackId;
         this._trackListEl.querySelectorAll('.mpd-track-item').forEach((el) => {
           el.classList.toggle('is-selected', el.dataset.trackId === trackId);
@@ -285,7 +347,30 @@ export class LoadingOverlay {
     });
   }
 
+  _setTrackLoadingUI(loading) {
+    if (this._startBtn) {
+      this._startBtn.disabled = loading;
+      if (!loading) {
+        this._startBtn.textContent = 'Drop In';
+      }
+    }
+    if (this._trackListEl) {
+      this._trackListEl.style.pointerEvents = loading ? 'none' : '';
+      this._trackListEl.style.opacity = loading ? '0.68' : '';
+    }
+  }
+
+  _cancelTrackLoad() {
+    if (this._loadAbortController) {
+      this._loadAbortController.abort();
+      this._loadAbortController = null;
+    }
+    this._isLoadingTrack = false;
+    this._setTrackLoadingUI(false);
+  }
+
   _showTrackPicker(show) {
+    this._cancelTrackLoad();
     this._choiceRow.style.display = show ? 'none' : 'flex';
     this._fieldsWrap.style.display = show ? 'flex' : 'none';
     if (show) {
@@ -311,6 +396,7 @@ export class LoadingOverlay {
   }
 
   _closeMusicDialog() {
+    this._cancelTrackLoad();
     if (this.musicDialog) this.musicDialog.style.display = 'none';
     if (this.presetSelector) this.presetSelector.style.display = 'flex';
   }
@@ -439,8 +525,6 @@ export class LoadingOverlay {
       };
 
       btn.addEventListener('click', handleSelect);
-      btn.addEventListener('touchend', handleSelect, { passive: false });
-      btn.addEventListener('pointerup', handleSelect);
       btn.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
           e.preventDefault();

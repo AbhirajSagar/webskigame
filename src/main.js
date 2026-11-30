@@ -52,11 +52,14 @@ scene.fog = new THREE.Fog(fogColor, 90, 335);
 
 const BASE_FOV = 65;
 
+const initialWidth = Math.max(1, window.innerWidth);
+const initialHeight = Math.max(1, window.innerHeight);
+
 // --- Dual-Camera Setup ---
 // Camera 2: World Camera (renders terrain, mountains, trees, skybox, clouds, and scenery)
 const worldCamera = new THREE.PerspectiveCamera(
   BASE_FOV,
-  window.innerWidth / window.innerHeight,
+  initialWidth / initialHeight,
   0.5,
   1400
 );
@@ -65,7 +68,7 @@ worldCamera.layers.set(0);
 // Camera 1: Character & Snowboard Camera (renders on top of the world)
 const characterCamera = new THREE.PerspectiveCamera(
   BASE_FOV,
-  window.innerWidth / window.innerHeight,
+  initialWidth / initialHeight,
   0.05,
   100
 );
@@ -76,6 +79,10 @@ const camera = worldCamera;
 
 // --- Renderer ---
 const canvas = document.querySelector('#webgl');
+canvas?.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+});
+
 const renderer = new THREE.WebGLRenderer({
   canvas,
   antialias: false, // Disabled MSAA for high-FPS fillrate (100+ FPS gameplay & capture)
@@ -84,8 +91,8 @@ const renderer = new THREE.WebGLRenderer({
 });
 
 function resizeViewport() {
-  const width = window.innerWidth;
-  const height = window.innerHeight;
+  const width = Math.max(1, window.innerWidth);
+  const height = Math.max(1, window.innerHeight);
 
   worldCamera.aspect = width / height;
   worldCamera.updateProjectionMatrix();
@@ -95,7 +102,7 @@ function resizeViewport() {
 
   renderer.setSize(width, height);
   // Cap pixel ratio at 1.0 to eliminate HiDPI fragment fillrate bottlenecks at 100+ FPS
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.0));
 }
 
 resizeViewport();

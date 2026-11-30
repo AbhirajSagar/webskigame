@@ -66,9 +66,9 @@ export class AtmosphereEditorUI {
     this.root = document.createElement('div');
     this.root.id = 'atmosphere-editor-root';
 
-    // Stop canvas/player from stealing clicks or keys inside the tuner
-    ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'wheel', 'keydown', 'keyup'].forEach((evt) => {
-      this.root.addEventListener(evt, (e) => e.stopPropagation());
+    // Stop canvas/player from stealing clicks, touches, or keys inside the tuner
+    ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchmove', 'touchend', 'wheel', 'keydown', 'keyup'].forEach((evt) => {
+      this.root.addEventListener(evt, (e) => e.stopPropagation(), evt.startsWith('touch') ? { passive: true } : undefined);
     });
 
     // Floating top-right toggle button

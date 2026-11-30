@@ -12,4 +12,11 @@ export const MUSIC_TRACKS = [
     audioUrl: '/music/give_it_to_me.wav',
     lrcUrl: '/music/give_it_to_me.lrc',
   },
+  {
+    id: 'love_me_not',
+    title: 'Love Me Not',
+    artist: 'Ravyn Lenae',
+    audioUrl: '/music/love_me_not.wav',
+    lrcUrl: '/music/love_me_not.lrc',
+  },
 ];

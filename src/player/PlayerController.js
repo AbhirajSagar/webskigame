@@ -302,9 +302,11 @@ export class PlayerController {
    * - Any touch when stopped: Automatically launches forward along gaze heading
    */
   _initTouchControls() {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (typeof window === 'undefined' || typeof document === 'undefined' || !this.domElement) return;
 
-    const onTouchStart = (e) => {
+    this._boundTouchStart = (e) => {
+      if (!this.isPlaying || this.isPaused) return;
+      if (e.target && e.target !== this.domElement) return;
       if (e.cancelable) e.preventDefault();
       const halfWidth = window.innerWidth * 0.5;
 
@@ -333,7 +335,9 @@ export class PlayerController {
       this._updateTouchState();
     };
 
-    const onTouchMove = (e) => {
+    this._boundTouchMove = (e) => {
+      if (!this.isPlaying || this.isPaused) return;
+      if (this.leftTouchIds.size === 0 && this.rightTouchId === null) return;
       if (e.cancelable) e.preventDefault();
       const sensitivity = this.touchSensitivity;
 
@@ -353,7 +357,9 @@ export class PlayerController {
       }
     };
 
-    const onTouchEnd = (e) => {
+    this._boundTouchEnd = (e) => {
+      if (!this.isPlaying || this.isPaused) return;
+      if (this.leftTouchIds.size === 0 && this.rightTouchId === null) return;
       if (e.cancelable) e.preventDefault();
 
       for (let i = 0; i < e.changedTouches.length; i++) {
@@ -380,11 +386,11 @@ export class PlayerController {
       this._updateTouchState();
     };
 
-    // Listen on window to ensure 100% touch capture across the whole screen on mobile browsers
-    window.addEventListener('touchstart', onTouchStart, { passive: false });
-    window.addEventListener('touchmove', onTouchMove, { passive: false });
-    window.addEventListener('touchend', onTouchEnd, { passive: false });
-    window.addEventListener('touchcancel', onTouchEnd, { passive: false });
+    // Bind directly to the WebGL canvas so UI overlays keep native taps & scrolling
+    this.domElement.addEventListener('touchstart', this._boundTouchStart, { passive: false });
+    this.domElement.addEventListener('touchmove', this._boundTouchMove, { passive: false });
+    this.domElement.addEventListener('touchend', this._boundTouchEnd, { passive: false });
+    this.domElement.addEventListener('touchcancel', this._boundTouchEnd, { passive: false });
   }
 
   _updateTouchState() {
@@ -1511,6 +1517,12 @@ export class PlayerController {
       this.domElement?.removeEventListener('mousedown', this._boundCanvasMouseDown);
       window.removeEventListener('mouseup', this._boundMouseUp);
       window.removeEventListener('mousemove', this._boundMouseMove);
+    }
+    if (this._boundTouchStart && this.domElement) {
+      this.domElement.removeEventListener('touchstart', this._boundTouchStart);
+      this.domElement.removeEventListener('touchmove', this._boundTouchMove);
+      this.domElement.removeEventListener('touchend', this._boundTouchEnd);
+      this.domElement.removeEventListener('touchcancel', this._boundTouchEnd);
     }
 
     if (this.character) {
