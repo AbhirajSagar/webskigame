@@ -42,6 +42,7 @@ export class LightingManager {
     renderer,
     terrainManager,
     player,
+    racerManager = null,
     cloudSystem = null,
     sunLensFlare = null,
     snowfallSystem = null,
@@ -52,6 +53,7 @@ export class LightingManager {
     this.renderer = renderer;
     this.terrainManager = terrainManager;
     this.player = player;
+    this.racerManager = racerManager;
     this.cloudSystem = cloudSystem;
     this.sunLensFlare = sunLensFlare;
     this.snowfallSystem = snowfallSystem;
@@ -69,10 +71,12 @@ export class LightingManager {
     this._forwardDir = new THREE.Vector3();
     this._shadowCenter = new THREE.Vector3();
     this._shadowCoverage = 46;
-    this._shadowSnapStep = ((2 * this._shadowCoverage) / 512) * 8;
+    this._shadowSnapStep = ((2 * this._shadowCoverage) / 512) * 20;
     this._lastShadowSnapX = Infinity;
     this._lastShadowSnapZ = Infinity;
     this._rebakeTimer = null;
+    this._scratchValleyCol = new THREE.Color();
+    this._scratchShadowCol = new THREE.Color();
 
     this._initLights();
     this._applySettings();
@@ -350,6 +354,8 @@ export class LightingManager {
       'snow',
       'rock',
       'lake',
+      'trail',
+      'airTrail',
     ];
     for (const key of sections) {
       if (customConfig[key] && typeof customConfig[key] === 'object') {
@@ -484,15 +490,39 @@ export class LightingManager {
       this.scene.fog = null;
     }
 
-    const dustNear = fog.enabled ? (isExpFog ? 25 : fog.near) : 99999;
-    const dustFar = fog.enabled
-      ? (isExpFog ? Math.max(80, Math.round(2.4 / Math.max(0.0005, Number(fog.density ?? 0.0042)))) : Math.max(fog.near + 10, fog.far))
-      : 100000;
-    if (this.player?.snowDust?.material?.uniforms) {
-      const u = this.player.snowDust.material.uniforms;
-      u.uFogColor.value.set(fog.color);
-      u.uFogNear.value = dustNear;
-      u.uFogFar.value = dustFar;
+    const trailCfg = {
+      ...(this.state.trail || {}),
+      sunlitColor: snow.sunlitColor,
+      shadowColor: snow.shadowColor,
+      creviceColor: snow.creviceColor,
+      sunDirection: this._sunDir,
+      fogColor: fog.color,
+      fogNear: fog.near,
+      fogFar: Math.max(fog.near + 10, fog.far),
+      fogDensity: fog.density ?? 0.0042,
+      fogType: fog.type,
+      fogEnabled: fog.enabled,
+    };
+    if (this.player?.snowTrail?.configure) {
+      this.player.snowTrail.configure(trailCfg);
+    }
+    const airTrailCfg = {
+      ...(this.state.airTrail || {}),
+      fogColor: trailCfg.fogColor,
+      fogNear: trailCfg.fogNear,
+      fogFar: trailCfg.fogFar,
+      fogDensity: trailCfg.fogDensity,
+      fogType: trailCfg.fogType,
+      fogEnabled: trailCfg.fogEnabled,
+    };
+    if (this.player?.airTrail?.configure) {
+      this.player.airTrail.configure(airTrailCfg);
+    }
+    if (this.racerManager?.configureTrails) {
+      this.racerManager.configureTrails(trailCfg);
+    }
+    if (this.racerManager?.configureAirTrails) {
+      this.racerManager.configureAirTrails(airTrailCfg);
     }
 
     if (this.cloudSystem?.mesh) {
@@ -560,6 +590,17 @@ export class LightingManager {
           lakeFresnel: lake?.lakeFresnel ?? DEFAULT_LAKE_CONFIG.lakeFresnel,
           lakeSSS: lake?.lakeSSS ?? DEFAULT_LAKE_CONFIG.lakeSSS,
           lakeNormalRipples: lake?.lakeNormalRipples ?? DEFAULT_LAKE_CONFIG.lakeNormalRipples,
+        });
+      }
+      if (matFactory.setAtmosphereFogConfig) {
+        this._scratchValleyCol.set(fog.color || '#bedaf7');
+        this._scratchShadowCol.set(snow.shadowColor || '#2d68bf');
+        this._scratchValleyCol.lerp(this._scratchShadowCol, 0.28);
+        matFactory.setAtmosphereFogConfig({
+          sunHazeColor: skybox.sunGlowColor || skybox.horizonColor || fog.color,
+          sunHazeIntensity: Math.min(0.65, Math.max(0.18, Number(skybox.sunGlowIntensity ?? 0.5) * 0.72)),
+          valleyMistColor: this._scratchValleyCol,
+          valleyMistIntensity: fog.enabled ? 0.28 : 0.0,
         });
       }
       if (matFactory.setDistantColor) {

@@ -201,10 +201,10 @@ class FoliageTypePool {
       const vy = playerVel.y * 0.8;
       const vz = playerVel.z;
 
-      // Speed-dependent duration: 1.8s at low speeds up to ~3.2s at high speeds for a slower, natural despawn
+      // Speed-dependent duration: crisp slipstream hang before peeling off
       const speedRatio = Math.min(1.0, Math.max(0.0, (speed - 2.5) / 18.0));
-      const totalLifetime = Math.min(3.4, Math.max(1.7, 1.8 + speedRatio * 1.4 + (Math.random() - 0.5) * 0.25));
-      const draftDuration = totalLifetime * 0.45; // follows player briefly, then flutters in free flight
+      const totalLifetime = Math.min(2.6, Math.max(1.3, 1.35 + speedRatio * 1.0 + (Math.random() - 0.5) * 0.20));
+      const draftDuration = totalLifetime * 0.25; // follows player briefly (~0.35-0.65s), then flutters in free flight
       const lifetime = totalLifetime;
 
       const scale = 0.48 + Math.random() * 0.32;
@@ -274,8 +274,8 @@ class FoliageTypePool {
       const vy = 1.0 + Math.random() * 4.0;
       const vz = rz * blastSpeed + playerVel.z * 0.5;
 
-      const totalLifetime = Math.min(3.5, Math.max(1.8, 1.9 + speedRatio * 1.4 + (Math.random() - 0.5) * 0.25));
-      const draftDuration = isSlipstream ? totalLifetime * 0.40 : 0;
+      const totalLifetime = Math.min(2.7, Math.max(1.4, 1.45 + speedRatio * 1.0 + (Math.random() - 0.5) * 0.20));
+      const draftDuration = isSlipstream ? totalLifetime * 0.22 : 0;
       const lifetime = totalLifetime;
       const scale = 0.52 + Math.random() * 0.38;
 
@@ -483,6 +483,7 @@ export class LeafParticleSystem {
       crimson: pinePool,
       spruce: pinePool,
     };
+    this._uniquePools = [pinePool];
 
     this._lastBrushTime = 0;
     this._treeBrushTimes = new Map();
@@ -627,7 +628,11 @@ export class LeafParticleSystem {
    */
   addFoliagePool(key, textureUrl = '/textures/pine-leaf-diff.png') {
     if (!this.pools[key]) {
-      this.pools[key] = new FoliageTypePool(this.scene, textureUrl, this.geometry, MAX_PARTICLES_PER_TYPE);
+      const pool = new FoliageTypePool(this.scene, textureUrl, this.geometry, MAX_PARTICLES_PER_TYPE);
+      this.pools[key] = pool;
+      if (!this._uniquePools.includes(pool)) {
+        this._uniquePools.push(pool);
+      }
     }
     return this.pools[key];
   }
@@ -636,8 +641,8 @@ export class LeafParticleSystem {
    * Updates all active particle pools.
    */
   update(dt, playerPos, playerVel, cameraPos, forwardDir, rightDir) {
-    for (const pool of Object.values(this.pools)) {
-      pool.update(dt, playerPos, playerVel, cameraPos, forwardDir, rightDir);
+    for (let i = 0; i < this._uniquePools.length; i++) {
+      this._uniquePools[i].update(dt, playerPos, playerVel, cameraPos, forwardDir, rightDir);
     }
   }
 
@@ -646,10 +651,11 @@ export class LeafParticleSystem {
    * @param {THREE.Scene} [scene]
    */
   dispose(scene) {
-    if (this.pools) {
-      for (const pool of Object.values(this.pools)) {
-        pool.dispose(scene);
+    if (this._uniquePools) {
+      for (let i = 0; i < this._uniquePools.length; i++) {
+        this._uniquePools[i].dispose(scene);
       }
+      this._uniquePools = [];
     }
     if (this.geometry) {
       this.geometry.dispose();

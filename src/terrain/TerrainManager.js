@@ -3,6 +3,7 @@ import { TerrainChunk } from './TerrainChunk.js';
 import { TerrainHeightmap } from './Noise.js';
 import { TerrainMaterialFactory } from './TerrainMaterial.js';
 import { TreeGenerator, TREE_MODEL_LIST } from './TreeGenerator.js';
+import { CaveSystem } from './CaveSystem.js';
 
 /**
  * TerrainManager
@@ -38,6 +39,24 @@ export class TerrainManager {
     this.heightmap = new TerrainHeightmap(this.seed, this.terrainConfig);
     this.materialFactory = new TerrainMaterialFactory();
 
+    // Procedural hill caves and recessed hillside cavities
+    this.caveSystem = new CaveSystem({
+      seed: this.seed,
+      heightmap: this.heightmap,
+      materialFactory: this.materialFactory,
+      getChunkSegmentsAt: (wx, wz) => {
+        const cx = Math.floor(wx / this.chunkSize);
+        const cz = Math.floor(wz / this.chunkSize);
+        const loaded = this.loadedChunks?.get(`${cx},${cz}`);
+        if (loaded) return loaded.segments;
+        const pcx = this.lastPlayerChunkX ?? 0;
+        const pcz = this.lastPlayerChunkZ ?? 0;
+        const dx = cx - pcx;
+        const dz = cz - pcz;
+        return this.getChunkSegmentsForDistSq(dx * dx + dz * dz);
+      },
+    });
+
     // Active model identifier ('/models/...', 'all', etc.)
     const initialTreeModel = options.treeModel || options.treeModelPath || (TREE_MODEL_LIST.length > 0 ? TREE_MODEL_LIST[0].path : null);
 
@@ -48,6 +67,7 @@ export class TerrainManager {
     this.treeGenerator = new TreeGenerator({
       seed: this.seed,
       heightmap: this.heightmap,
+      caveSystem: this.caveSystem,
       treeModel: initialTreeModel,
       chunkSize: this.chunkSize,
       treeGridStep: options.treeGridStep,
@@ -87,6 +107,10 @@ export class TerrainManager {
     this.buildQueue = [];
     this.queuedKeys = new Set();
 
+    // Deferred tree generation queue so chunk mesh + trees never spike the same frame
+    this.treeBuildQueue = [];
+    this.queuedTreeKeys = new Set();
+
     // Re-meshing queue for asynchronous, frame-budgeted terrain LOD transitions
     this.remeshQueue = [];
     this.queuedRemeshKeys = new Set();
@@ -119,8 +143,13 @@ export class TerrainManager {
   rebuildAllTerrain() {
     this.remeshQueue = [];
     this.queuedRemeshKeys.clear();
+    this.treeBuildQueue = [];
+    this.queuedTreeKeys.clear();
+    if (this.caveSystem) {
+      this.caveSystem.clearCache();
+    }
     for (const chunk of this.loadedChunks.values()) {
-      chunk.rebuildMesh();
+      chunk.rebuildMesh(this.scene);
       chunk.rebuildTrees(this.scene);
     }
   }
@@ -269,9 +298,13 @@ export class TerrainManager {
       }
     }
 
-    // 0. Update dynamic material uniforms (time, camera position for glints & drift)
+    // 0. Update dynamic material uniforms (time, camera position, nearest active cave cutouts)
     if (time !== undefined && this.materialFactory) {
       this.materialFactory.update(time, cameraPosition);
+    }
+    if (this.caveSystem && this.materialFactory && cameraPosition) {
+      const nearestCaves = this.caveSystem.getNearestCaves(cameraPosition.x, cameraPosition.z);
+      this.materialFactory.setCaves(nearestCaves);
     }
 
     const px = playerPosition.x;
@@ -291,11 +324,19 @@ export class TerrainManager {
     // Continuously update tree LODs, view frustum culling, and distance-culled shadows
     this._updateTreeLODs(px, pz, cameraFrustum);
 
-    // Process queued chunk builds (rate-limited per frame for smooth 60fps)
-    this._processBuildQueue(frameStartTime);
+    // Process queued chunk builds (rate-limited per frame for smooth frame pacing)
+    const builtChunks = this._processBuildQueue(frameStartTime);
 
-    // Process queued chunk LOD remeshing (rate-limited per frame for smooth 60fps)
-    this._processRemeshQueue(frameStartTime);
+    // Defer tree generation to frames without new chunk geometry builds
+    let builtTrees = 0;
+    if (builtChunks === 0) {
+      builtTrees = this._processTreeQueue(frameStartTime);
+    }
+
+    // Process queued chunk LOD remeshing only on idle streaming frames
+    if (builtChunks === 0 && builtTrees === 0) {
+      this._processRemeshQueue(frameStartTime);
+    }
   }
 
   /**
@@ -421,6 +462,7 @@ export class TerrainManager {
         chunk.dispose(this.scene);
         this.loadedChunks.delete(key);
         this.queuedRemeshKeys.delete(key);
+        this.queuedTreeKeys.delete(key);
       } else {
         // Enqueue LOD changes with hysteresis instead of synchronously stalling the frame
         const targetSegments = this.getChunkSegmentsForDistSq(distSq, chunk.segments);
@@ -502,9 +544,13 @@ export class TerrainManager {
                 this.materialFactory,
                 this.treeGenerator,
                 true,
-                this.treeShadowRange
+                this.treeShadowRange,
+                this.caveSystem
               );
               this.scene.add(chunk.mesh);
+              if (chunk.caveGroup) {
+                this.scene.add(chunk.caveGroup);
+              }
               const playerX = (this.lastPlayerChunkX ?? 0) * this.chunkSize;
               const playerZ = (this.lastPlayerChunkZ ?? 0) * this.chunkSize;
               const dist = this._getChunkBoundaryDistance(chunk, playerX, playerZ);
@@ -576,23 +622,65 @@ export class TerrainManager {
             this.materialFactory,
             this.treeGenerator,
             isNear,
-            this.treeShadowRange
+            this.treeShadowRange,
+            this.caveSystem
           );
 
           this.scene.add(chunk.mesh);
+          if (chunk.caveGroup) {
+            this.scene.add(chunk.caveGroup);
+          }
           const playerX = (this.lastPlayerChunkX ?? 0) * this.chunkSize;
           const playerZ = (this.lastPlayerChunkZ ?? 0) * this.chunkSize;
           const dist = this._getChunkBoundaryDistance(chunk, playerX, playerZ);
           const activeFrustum = this._hasCameraFrustum ? this.cameraFrustum : null;
-          if (this.treeGenerator.isLoaded) {
-            chunk.buildTrees(this.scene, dist <= this.treeShadowRange, dist, activeFrustum);
-          }
           chunk.updateTreeLOD(dist * dist, activeFrustum, this.treeShadowRange, true, this.maxViewDistSq);
           this.loadedChunks.set(key, chunk);
+          if (this.treeGenerator.isLoaded && !this.queuedTreeKeys.has(key)) {
+            this.queuedTreeKeys.add(key);
+            this.treeBuildQueue.push({ key, cx: item.cx, cz: item.cz });
+          }
           buildsThisFrame++;
         }
       }
     }
+    return buildsThisFrame;
+  }
+
+  _processTreeQueue(startTime = performance.now()) {
+    if (this.treeBuildQueue.length === 0 || !this.treeGenerator.isLoaded) return 0;
+
+    const pcx = this.lastPlayerChunkX ?? 0;
+    const pcz = this.lastPlayerChunkZ ?? 0;
+    let bestIdx = 0;
+    let bestScore = Infinity;
+    for (let i = 0; i < this.treeBuildQueue.length; i++) {
+      const it = this.treeBuildQueue[i];
+      const dx = it.cx - pcx;
+      const dz = it.cz - pcz;
+      const visBonus = this._isChunkCellVisible(it.cx, it.cz) ? 0 : 1000;
+      const score = visBonus + dx * dx + dz * dz;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    const item = this.treeBuildQueue.splice(bestIdx, 1)[0];
+    this.queuedTreeKeys.delete(item.key);
+
+    const chunk = this.loadedChunks.get(item.key);
+    if (!chunk || chunk.isDisposed || chunk.treeMesh3D || chunk.treeMeshImpostor) {
+      return 0;
+    }
+
+    const playerX = pcx * this.chunkSize;
+    const playerZ = pcz * this.chunkSize;
+    const dist = this._getChunkBoundaryDistance(chunk, playerX, playerZ);
+    const activeFrustum = this._hasCameraFrustum ? this.cameraFrustum : null;
+    chunk.buildTrees(this.scene, dist <= this.treeShadowRange, dist, activeFrustum);
+    chunk.updateTreeLOD(dist * dist, activeFrustum, this.treeShadowRange, true, this.maxViewDistSq);
+    return (performance.now() - startTime) > 0 ? 1 : 1;
   }
 
   /**
@@ -630,7 +718,7 @@ export class TerrainManager {
 
       const targetSegments = this.getChunkSegmentsForDistSq(distSq, chunk.segments);
       if (chunk.segments !== targetSegments) {
-        chunk.setTargetSegments(targetSegments);
+        chunk.setTargetSegments(targetSegments, this.scene);
         remeshedCount++;
       }
     }
@@ -706,10 +794,26 @@ export class TerrainManager {
   }
 
   /**
-   * Helper to query analytical height at any world position
+   * Queries whether (x, y, z) lies inside a cave below its roof.
+   */
+  queryCaveState(x, y, z) {
+    return this.caveSystem ? this.caveSystem.queryPlayerCaveState(x, y, z) : null;
+  }
+
+  /**
+   * Queries floor, roof, local coordinates, and normal for a specific active cave.
+   */
+  queryCaveForPoint(cave, x, z) {
+    return (this.caveSystem && cave) ? this.caveSystem.queryCaveForPoint(cave, x, z) : null;
+  }
+
+  /**
+   * Helper to query analytical height at any world position (incorporating graded cave mouth aprons)
    */
   getHeightAt(worldX, worldZ) {
-    return this.heightmap.getHeight(worldX, worldZ);
+    return this.caveSystem
+      ? this.caveSystem.getTerrainHeight(worldX, worldZ)
+      : this.heightmap.getHeight(worldX, worldZ);
   }
 
   /**
@@ -724,7 +828,7 @@ export class TerrainManager {
     const posAttr = chunk?.mesh?.geometry?.attributes?.position;
     const seg = chunk?.segments;
     if (!posAttr || !seg) {
-      return this.heightmap.getHeight(worldX, worldZ);
+      return this.getHeightAt(worldX, worldZ);
     }
 
     const step = this.chunkSize / seg;
@@ -760,20 +864,39 @@ export class TerrainManager {
   }
 
   /**
-   * Returns the maximum of analytical and rendered mesh height at (worldX, worldZ)
-   * so neither the rider nor the camera can ever sink beneath visible terrain triangles.
+   * Returns the active rideable surface height at (worldX, worldZ).
+   * When refY is supplied and lies inside a cave/cavity below its roof, returns the cave floor height
+   * instead of the hill ridge overhead.
    */
-  getSafeHeightAt(worldX, worldZ) {
-    const analytical = this.heightmap.getHeight(worldX, worldZ);
+  getSafeHeightAt(worldX, worldZ, refY = null) {
+    if (refY !== null && this.caveSystem) {
+      const caveState = this.caveSystem.queryPlayerCaveState(worldX, refY, worldZ);
+      if (caveState) {
+        return caveState.floorY;
+      }
+    }
+    const analytical = this.getHeightAt(worldX, worldZ);
     const mesh = this.getMeshHeightAt(worldX, worldZ);
     return mesh > analytical ? mesh : analytical;
   }
 
   /**
-   * Helper to query normal at any world position
+   * Helper to query normal at any world position (cave-aware when refY is supplied)
    */
-  getNormalAt(worldX, worldZ, out = null) {
-    return this.heightmap.getNormal(worldX, worldZ, 0.85, out);
+  getNormalAt(worldX, worldZ, out = null, refY = null) {
+    if (refY !== null && this.caveSystem) {
+      const caveState = this.caveSystem.queryPlayerCaveState(worldX, refY, worldZ);
+      if (caveState) {
+        const target = out || { x: 0, y: 1, z: 0 };
+        target.x = caveState.normal.x;
+        target.y = caveState.normal.y;
+        target.z = caveState.normal.z;
+        return target;
+      }
+    }
+    return this.caveSystem
+      ? this.caveSystem.getTerrainNormal(worldX, worldZ, 0.85, out)
+      : this.heightmap.getNormal(worldX, worldZ, 0.85, out);
   }
 
   /**

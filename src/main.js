@@ -2,6 +2,7 @@ import * as THREE from 'three';
 window.THREE = THREE;
 import { TerrainManager } from './terrain/TerrainManager.js';
 import { PlayerController } from './player/PlayerController.js';
+import { RacerManager } from './player/RacerManager.js';
 import { LoadingOverlay } from './ui/LoadingOverlay.js';
 import { CloudSystem } from './environment/CloudSystem.js';
 import { SpeedEffects } from './fx/SpeedEffects.js';
@@ -15,6 +16,7 @@ import {
   LIGHTING_PRESETS,
 } from './environment/LightingPresets.js';
 import { AtmosphereEditorUI } from './ui/AtmosphereEditorUI.js';
+import { GameplayRecorderUI } from './ui/GameplayRecorderUI.js';
 import { MusicLyricsPlayer } from './audio/MusicLyricsPlayer.js';
 import './style.css';
 
@@ -131,6 +133,7 @@ const terrainManager = new TerrainManager(scene, {
 
 // --- Player Controller (First-Person FPS Skater & Snowboard System) ---
 const player = new PlayerController(worldCamera, canvas, terrainManager, scene, characterCamera, characterScene);
+const racerManager = new RacerManager(scene, terrainManager, player);
 
 // --- Alpine Volumetric Particle Cloud System (toggled per preset) ---
 const cloudSystem = new CloudSystem(scene, {
@@ -160,6 +163,7 @@ const lightingManager = new LightingManager({
   renderer,
   terrainManager,
   player,
+  racerManager,
   cloudSystem,
   sunLensFlare,
   snowfallSystem,
@@ -173,11 +177,58 @@ const skyboxPromise = lightingManager.loadSkybox(LIGHTING_PRESETS[DEFAULT_PRESET
 const treesPromise = terrainManager.treeGenerator.load();
 
 // Character and snowboard 3D models loading promise (Skateboarding.fbx + board.fbx)
-const riderPromise = player.character.load();
+const riderPromise = player.character.load().then((res) => {
+  racerManager.initFromCharacter(player.character);
+  return res;
+});
 
 // Coordinate asset loading: wait until skybox, trees, and rider finish
 const MAX_LOAD_TIMEOUT = 10000;
 const timeoutPromise = new Promise((resolve) => setTimeout(resolve, MAX_LOAD_TIMEOUT));
+
+function prewarmShaders() {
+  const hiddenRestore = [];
+  const tempShow = (obj) => {
+    if (!obj || obj.visible) return;
+    hiddenRestore.push(obj);
+    obj.visible = true;
+  };
+
+  scene.traverse((obj) => {
+    if ((obj.isMesh || obj.isPoints || obj.isLine || obj.isSprite) && !obj.visible) {
+      tempShow(obj);
+    }
+  });
+  tempShow(speedEffects?.vignetteMesh);
+  tempShow(speedEffects?.streakMesh);
+
+  let tempDistantMesh = null;
+  if (terrainManager?.materialFactory?.getDistantMaterial) {
+    tempDistantMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      terrainManager.materialFactory.getDistantMaterial()
+    );
+    tempDistantMesh.frustumCulled = false;
+    scene.add(tempDistantMesh);
+  }
+
+  renderer.compile(scene, worldCamera);
+  renderer.compile(characterScene, characterCamera);
+
+  if (renderer.shadowMap.enabled) {
+    renderer.shadowMap.needsUpdate = true;
+    renderer.autoClear = true;
+    renderer.render(scene, worldCamera);
+  }
+
+  if (tempDistantMesh) {
+    scene.remove(tempDistantMesh);
+    tempDistantMesh.geometry.dispose();
+  }
+  for (let i = 0; i < hiddenRestore.length; i++) {
+    hiddenRestore[i].visible = false;
+  }
+}
 
 Promise.race([
   Promise.all([skyboxPromise, treesPromise, riderPromise]),
@@ -192,8 +243,7 @@ Promise.race([
 
       // Pre-generate immediate terrain chunks and compile WebGL shaders
       terrainManager.update(player.position, 0, worldCamera);
-      renderer.compile(scene, worldCamera);
-      renderer.compile(characterScene, characterCamera);
+      prewarmShaders();
       renderer.render(scene, worldCamera);
     } catch (err) {
       console.warn('Pre-warming WebGL render warning:', err);
@@ -201,9 +251,6 @@ Promise.race([
 
     // Transition loading overlay to reveal preset choice buttons
     loadingOverlay.setReady();
-
-    // Warm up alternate preset skybox in background for instant switching
-    lightingManager.preloadSkybox(LIGHTING_PRESETS.goldenHour.skybox.path);
   })
   .catch((err) => {
     console.warn('Asset loader finished with warning:', err);
@@ -214,6 +261,7 @@ Promise.race([
 const atmosphereEditor = new AtmosphereEditorUI({
   lightingManager,
   player,
+  racerManager,
   captureThumbnail: () => {
     renderer.autoClear = true;
     renderer.render(scene, worldCamera);
@@ -234,12 +282,24 @@ const atmosphereEditor = new AtmosphereEditorUI({
 const musicPlayer = new MusicLyricsPlayer();
 loadingOverlay.attachMusicPlayer(musicPlayer);
 
+// --- Marketing Gameplay Video Recorder ---
+const gameplayRecorder = new GameplayRecorderUI({
+  canvas,
+  musicPlayer,
+  manualFrameCapture: true,
+});
+
 // Launch downhill ski run with the user's chosen lighting preset
 loadingOverlay.onPlay(async (presetId, { openEditor = false, withMusic = false } = {}) => {
   if (withMusic && musicPlayer.hasAudio() && !musicPlayer.pendingStart && !musicPlayer.hasStarted) {
     musicPlayer.armForLanding();
   }
   await lightingManager.applyPreset(presetId);
+  try {
+    prewarmShaders();
+  } catch (err) {
+    console.warn('Preset shader prewarm warning:', err);
+  }
   atmosphereEditor.syncFromManager();
   player.start();
   speedEffects.start();
@@ -256,6 +316,7 @@ window.__GAME = {
   characterCamera,
   renderer,
   player,
+  racerManager,
   terrainManager,
   cloudSystem,
   sunLensFlare,
@@ -263,6 +324,7 @@ window.__GAME = {
   speedEffects,
   lightingManager,
   atmosphereEditor,
+  gameplayRecorder,
   musicPlayer,
   loadingOverlay,
   LIGHTING_PRESETS,
@@ -275,18 +337,26 @@ const fpsCounter = new FpsCounter();
 
 // --- Simulation & Render Loop ---
 const clock = new THREE.Clock();
+let smoothedDelta = 0;
 
 function animate() {
   requestAnimationFrame(animate);
   fpsCounter.update();
 
-  // Delta time clamping prevents physics tunneling and loading spikes after tab switch / hitches
+  // Smooth out timer/VSync micro-jitter while preserving true refresh pacing and clamping spikes
   const rawDelta = clock.getDelta();
-  const delta = Math.min(rawDelta, 0.05);
+  const clampedDelta = Math.min(rawDelta, 0.05);
+  if (rawDelta > 0.08 || smoothedDelta <= 0) {
+    smoothedDelta = clampedDelta;
+  } else {
+    smoothedDelta = smoothedDelta * 0.80 + clampedDelta * 0.20;
+  }
+  const delta = smoothedDelta;
   const elapsedTime = clock.getElapsedTime();
 
   // 1. Update player physics, cameras, rider animations, and snow spray
   player.update(delta);
+  racerManager.update(delta, elapsedTime);
 
   // Start armed music on the exact moment the player lands on the snow
   if (player.isPlaying && player.isGrounded && musicPlayer.pendingStart) {
@@ -319,6 +389,9 @@ function animate() {
   renderer.autoClear = false;
   renderer.clearDepth();
   renderer.render(characterScene, characterCamera);
+
+  // Push freshly rendered WebGL backbuffer frame to marketing recorder when active
+  gameplayRecorder.captureFrame();
 }
 
 animate();

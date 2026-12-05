@@ -114,8 +114,9 @@ export class SnowfallSystem {
         void main() {
           if (vAlpha <= 0.005) discard;
           vec2 c = gl_PointCoord - vec2(0.5);
-          float r = length(c) * 2.0;
-          if (r > 1.0) discard;
+          float rSq = dot(c, c);
+          if (rSq > 0.25) discard;
+          float r = sqrt(rSq) * 2.0;
           float soft = smoothstep(1.0, 0.15, r);
           gl_FragColor = vec4(uColor, soft * vAlpha * uOpacity);
         }

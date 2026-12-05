@@ -142,6 +142,7 @@ export class SpeedEffects {
           centered.y /= uAspect;
         }
         float dist = length(centered);
+        if (dist < 0.44) discard;
 
         // Radial tunnel vignette: transparent in center (r < 0.48), darkening at outer perimeter
         float vignette = smoothstep(0.46, 0.98, dist);
@@ -151,13 +152,15 @@ export class SpeedEffects {
         float ripple = sin(rippleAngle * 14.0 + uTime * 18.0) * 0.06;
         float windFringe = smoothstep(0.58, 1.08, dist + ripple * uSpeedRatio);
 
+        float alpha = (vignette * 0.42 + windFringe * 0.28) * uSpeedRatio;
+        if (alpha <= 0.002) discard;
+
         // Subtle cool icy alpine blue-white tint on fringe + soft dark corner vignette
         vec3 darkCorner = vec3(0.03, 0.06, 0.12);
         vec3 icyGlow = vec3(0.82, 0.92, 1.0);
         vec3 color = mix(darkCorner, icyGlow, windFringe * 0.5);
 
-        float alpha = (vignette * 0.42 + windFringe * 0.28) * uSpeedRatio;
-        gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.68));
+        gl_FragColor = vec4(color, min(alpha, 0.68));
       }
     `;
 

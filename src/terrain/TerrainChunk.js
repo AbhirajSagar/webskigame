@@ -16,8 +16,9 @@ export class TerrainChunk {
    * @param {TreeGenerator|null} treeGenerator
    * @param {boolean} [isNear=true]
    * @param {number} [treeShadowRange=55]
+   * @param {import('./CaveSystem.js').CaveSystem|null} [caveSystem=null]
    */
-  constructor(chunkX, chunkZ, size, segments, heightmap, materialFactory, treeGenerator = null, isNear = true, treeShadowRange = 55) {
+  constructor(chunkX, chunkZ, size, segments, heightmap, materialFactory, treeGenerator = null, isNear = true, treeShadowRange = 55, caveSystem = null) {
     this.chunkX = chunkX;
     this.chunkZ = chunkZ;
     this.size = size;
@@ -27,8 +28,12 @@ export class TerrainChunk {
     this.treeGenerator = treeGenerator;
     this.isNear = isNear;
     this.treeShadowRange = treeShadowRange;
+    this.caveSystem = caveSystem;
 
     this.mesh = null;
+    this.caveGroup = null;
+    this.caveBounds = null;
+    this.hasCaveOverlap = false;
     this.treeMesh3D = null;
     this.treeMeshImpostor = null;
     this.activeTreeLOD = null; // 0 = 3D (<= 180m), 1 = cross-quad billboard impostor (> 200m)
@@ -78,8 +83,16 @@ export class TerrainChunk {
     const stride = this.segments + 1;
     const step = this.size / this.segments;
 
+    const hasCaveOverlap = this.caveSystem
+      ? this.caveSystem.hasCaveNearChunk(this.chunkX, this.chunkZ, this.size)
+      : false;
+    this.hasCaveOverlap = hasCaveOverlap;
+
     const lakeDataArray = new Float32Array(vertexCount * 2);
     const hasLakeData = Boolean(this.heightmap.getLakeData);
+    const getH = (wx, wz) => ((this.caveSystem && hasCaveOverlap)
+      ? this.caveSystem.getTerrainHeight(wx, wz)
+      : this.heightmap.getHeight(wx, wz));
 
     // Pass 1: Compute heights, lake factors and elevation bounds
     for (let i = 0; i < vertexCount; i++) {
@@ -87,7 +100,7 @@ export class TerrainChunk {
       const worldX = this.worldCenterX + posArr[i3];
       const worldZ = this.worldCenterZ + posArr[i3 + 2];
 
-      const worldY = this.heightmap.getHeight(worldX, worldZ);
+      const worldY = getH(worldX, worldZ);
       posArr[i3 + 1] = worldY;
 
       if (hasLakeData) {
@@ -116,10 +129,10 @@ export class TerrainChunk {
         const worldX = this.worldCenterX + posArr[i3];
         const worldZ = this.worldCenterZ + posArr[i3 + 2];
 
-        const hL = (ix > 0) ? posArr[(i - 1) * 3 + 1] : this.heightmap.getHeight(worldX - step, worldZ);
-        const hR = (ix < this.segments) ? posArr[(i + 1) * 3 + 1] : this.heightmap.getHeight(worldX + step, worldZ);
-        const hD = (iz > 0) ? posArr[(i - stride) * 3 + 1] : this.heightmap.getHeight(worldX, worldZ - step);
-        const hU = (iz < this.segments) ? posArr[(i + stride) * 3 + 1] : this.heightmap.getHeight(worldX, worldZ + step);
+        const hL = (ix > 0) ? posArr[(i - 1) * 3 + 1] : getH(worldX - step, worldZ);
+        const hR = (ix < this.segments) ? posArr[(i + 1) * 3 + 1] : getH(worldX + step, worldZ);
+        const hD = (iz > 0) ? posArr[(i - stride) * 3 + 1] : getH(worldX, worldZ - step);
+        const hU = (iz < this.segments) ? posArr[(i + stride) * 3 + 1] : getH(worldX, worldZ + step);
 
         const dhdx = (hR - hL) / (2.0 * step);
         const dhdz = (hU - hD) / (2.0 * step);
@@ -163,6 +176,9 @@ export class TerrainChunk {
     const finalNormArray = new Float32Array(totalVertexCount * 3);
     const finalUvArray = new Float32Array(totalVertexCount * 2);
     const finalLakeArray = new Float32Array(totalVertexCount * 2);
+    const finalCaveFloorArray = new Float32Array(totalVertexCount);
+    const finalCaveAOArray = new Float32Array(totalVertexCount);
+    finalCaveAOArray.fill(1.0);
 
     const uvAttr = geometry.attributes.uv;
 
@@ -190,6 +206,9 @@ export class TerrainChunk {
 
       finalLakeArray[skirtIdx * 2 + 0] = finalLakeArray[surfIdx * 2 + 0];
       finalLakeArray[skirtIdx * 2 + 1] = finalLakeArray[surfIdx * 2 + 1];
+
+      finalCaveFloorArray[skirtIdx] = -1.0;
+      finalCaveAOArray[skirtIdx] = 1.0;
     }
 
     // Build unified index buffer (surface triangles + skirt quad triangles)
@@ -205,6 +224,7 @@ export class TerrainChunk {
     for (let k = 0; k < M; k++) {
       const idxA = perimeterIndices[k];
       const idxB = perimeterIndices[(k + 1) % M];
+
       const idxASkirt = vertexCount + k;
       const idxBSkirt = vertexCount + ((k + 1) % M);
 
@@ -219,11 +239,17 @@ export class TerrainChunk {
       finalIndexArray[idxPtr++] = idxASkirt;
     }
 
+    const usedIndexArray = idxPtr === totalIndexCount
+      ? finalIndexArray
+      : finalIndexArray.subarray(0, idxPtr);
+
     geometry.setAttribute('position', new THREE.BufferAttribute(finalPosArray, 3));
     geometry.setAttribute('normal', new THREE.BufferAttribute(finalNormArray, 3));
     geometry.setAttribute('uv', new THREE.BufferAttribute(finalUvArray, 2));
     geometry.setAttribute('aLakeData', new THREE.BufferAttribute(finalLakeArray, 2));
-    geometry.setIndex(new THREE.BufferAttribute(finalIndexArray, 1));
+    geometry.setAttribute('aCaveFloor', new THREE.BufferAttribute(finalCaveFloorArray, 1));
+    geometry.setAttribute('aCaveAO', new THREE.BufferAttribute(finalCaveAOArray, 1));
+    geometry.setIndex(new THREE.BufferAttribute(usedIndexArray, 1));
 
     geometry.computeBoundingBox();
     geometry.computeBoundingSphere();
@@ -261,14 +287,78 @@ export class TerrainChunk {
     this.mesh.position.set(this.worldCenterX, 0, this.worldCenterZ);
     this.mesh.castShadow = false; // Terrain only receives shadows, never casts onto itself
     this.mesh.receiveShadow = true;
+
+    this._buildCaves(null);
+  }
+
+  /**
+   * Builds or rebuilds watertight cave & cavity interior meshes and world bounding boxes.
+   * @param {THREE.Scene|null} [scene=null]
+   * @private
+   */
+  _buildCaves(scene = null) {
+    this._disposeCaveGroup(scene);
+
+    if (!this.caveSystem) {
+      this.hasCaveOverlap = false;
+      return;
+    }
+
+    this.hasCaveOverlap = this.caveSystem.hasCaveNearChunk(this.chunkX, this.chunkZ, this.size);
+
+    if (this.segments < 8 || !this.hasCaveOverlap) {
+      return;
+    }
+
+    this.caveGroup = this.caveSystem.generateChunkCaves(
+      this.chunkX,
+      this.chunkZ,
+      this.size,
+      this.segments
+    );
+
+    if (this.caveGroup) {
+      const box = new THREE.Box3();
+      this.caveGroup.traverse((obj) => {
+        if (obj.isMesh && obj.geometry) {
+          if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
+          if (obj.geometry.boundingBox) box.union(obj.geometry.boundingBox);
+        }
+      });
+      this.caveBounds = box.isEmpty() ? null : box;
+      if (scene) {
+        scene.add(this.caveGroup);
+      }
+    }
+  }
+
+  /**
+   * Disposes existing cave meshes and removes them from the scene.
+   * @private
+   */
+  _disposeCaveGroup(scene = null) {
+    if (!this.caveGroup) return;
+    const targetScene = scene || this.caveGroup.parent;
+    if (targetScene) {
+      targetScene.remove(this.caveGroup);
+    }
+    this.caveGroup.traverse((obj) => {
+      if (obj.isMesh && obj.geometry) {
+        obj.geometry.dispose();
+      }
+    });
+    this.caveGroup.clear();
+    this.caveGroup = null;
+    this.caveBounds = null;
   }
 
   /**
    * Updates terrain resolution seamlessly when distance tier changes.
    * Disposes old geometry and generates new LOD plane geometry in-place.
    * @param {number} targetSegments
+   * @param {THREE.Scene|null} [scene=null]
    */
-  setTargetSegments(targetSegments) {
+  setTargetSegments(targetSegments, scene = null) {
     if (this.isDisposed) return;
     if (this.segments === targetSegments) return;
 
@@ -283,23 +373,18 @@ export class TerrainChunk {
 
       const half = this.size * 0.5;
       if (this.terrainBounds) {
-        this.terrainBounds.set(
-          new THREE.Vector3(this.worldCenterX - half, minY - 1, this.worldCenterZ - half),
-          new THREE.Vector3(this.worldCenterX + half, maxY + 1, this.worldCenterZ + half)
-        );
+        this.terrainBounds.min.set(this.worldCenterX - half, minY - 1, this.worldCenterZ - half);
+        this.terrainBounds.max.set(this.worldCenterX + half, maxY + 1, this.worldCenterZ + half);
       }
       if (this.treeBounds) {
-        this.treeBounds.set(
-          new THREE.Vector3(this.worldCenterX - half - 6, minY - 1, this.worldCenterZ - half - 6),
-          new THREE.Vector3(this.worldCenterX + half + 6, maxY + 28, this.worldCenterZ + half + 6)
-        );
+        this.treeBounds.min.set(this.worldCenterX - half - 6, minY - 1, this.worldCenterZ - half - 6);
+        this.treeBounds.max.set(this.worldCenterX + half + 6, maxY + 28, this.worldCenterZ + half + 6);
       }
       if (this.shadowCasterBounds) {
-        this.shadowCasterBounds.set(
-          new THREE.Vector3(this.worldCenterX - half - 10, minY - 1, this.worldCenterZ - half - 10),
-          new THREE.Vector3(this.worldCenterX + half + 26, maxY + 28, this.worldCenterZ + half + 26)
-        );
+        this.shadowCasterBounds.min.set(this.worldCenterX - half - 10, minY - 1, this.worldCenterZ - half - 10);
+        this.shadowCasterBounds.max.set(this.worldCenterX + half + 26, maxY + 28, this.worldCenterZ + half + 26);
       }
+      this._buildCaves(scene || this.mesh.parent);
     }
   }
 
@@ -314,10 +399,11 @@ export class TerrainChunk {
   }
 
   /**
-   * Rebuilds the chunk's terrain mesh and bounding boxes in-place.
+   * Rebuilds the chunk's terrain mesh, caves, and bounding boxes in-place.
    * Useful when terrain parameters or heightmap configuration change dynamically.
+   * @param {THREE.Scene|null} [scene=null]
    */
-  rebuildMesh() {
+  rebuildMesh(scene = null) {
     if (this.isDisposed || !this.mesh) return;
     const oldGeom = this.mesh.geometry;
     const { geometry, minY, maxY } = this._buildGeometry();
@@ -326,23 +412,18 @@ export class TerrainChunk {
 
     const half = this.size * 0.5;
     if (this.terrainBounds) {
-      this.terrainBounds.set(
-        new THREE.Vector3(this.worldCenterX - half, minY - 1, this.worldCenterZ - half),
-        new THREE.Vector3(this.worldCenterX + half, maxY + 1, this.worldCenterZ + half)
-      );
+      this.terrainBounds.min.set(this.worldCenterX - half, minY - 1, this.worldCenterZ - half);
+      this.terrainBounds.max.set(this.worldCenterX + half, maxY + 1, this.worldCenterZ + half);
     }
     if (this.treeBounds) {
-      this.treeBounds.set(
-        new THREE.Vector3(this.worldCenterX - half - 6, minY - 1, this.worldCenterZ - half - 6),
-        new THREE.Vector3(this.worldCenterX + half + 6, maxY + 28, this.worldCenterZ + half + 6)
-      );
+      this.treeBounds.min.set(this.worldCenterX - half - 6, minY - 1, this.worldCenterZ - half - 6);
+      this.treeBounds.max.set(this.worldCenterX + half + 6, maxY + 28, this.worldCenterZ + half + 6);
     }
     if (this.shadowCasterBounds) {
-      this.shadowCasterBounds.set(
-        new THREE.Vector3(this.worldCenterX - half - 10, minY - 1, this.worldCenterZ - half - 10),
-        new THREE.Vector3(this.worldCenterX + half + 26, maxY + 28, this.worldCenterZ + half + 26)
-      );
+      this.shadowCasterBounds.min.set(this.worldCenterX - half - 10, minY - 1, this.worldCenterZ - half - 10);
+      this.shadowCasterBounds.max.set(this.worldCenterX + half + 26, maxY + 28, this.worldCenterZ + half + 26);
     }
+    this._buildCaves(scene || this.mesh.parent);
   }
 
   /**
@@ -392,6 +473,7 @@ export class TerrainChunk {
 
     if (!withinViewRange) {
       if (this.mesh && this.mesh.visible) this.mesh.visible = false;
+      if (this.caveGroup && this.caveGroup.visible) this.caveGroup.visible = false;
       if (this.treeMesh3D && this.treeMesh3D.visible) {
         this.treeMesh3D.visible = false;
         this._setCastShadowOnObj(this.treeMesh3D, false);
@@ -403,6 +485,7 @@ export class TerrainChunk {
     }
 
     // --- 1. Terrain Mesh Visibility & Distant Shader LOD (Frustum + Horizon Fog Distance Culling) ---
+    let isDistant = distSq > 125 * 125;
     if (this.mesh) {
       const terrainInView = cameraFrustum
         ? (this.terrainBounds ? cameraFrustum.intersectsBox(this.terrainBounds) : true)
@@ -410,8 +493,9 @@ export class TerrainChunk {
       if (this.mesh.visible !== terrainInView) {
         this.mesh.visible = terrainInView;
       }
+      const materialLimitSq = this.hasCaveOverlap ? 245 * 245 : 125 * 125;
+      isDistant = distSq > materialLimitSq;
       if (terrainInView && this.materialFactory) {
-        const isDistant = distSq > 125 * 125;
         const targetMat = isDistant
           ? this.materialFactory.getDistantMaterial()
           : this.materialFactory.getMaterial();
@@ -422,6 +506,15 @@ export class TerrainChunk {
         if (this.mesh.receiveShadow !== wantReceiveShadow) {
           this.mesh.receiveShadow = wantReceiveShadow;
         }
+      }
+    }
+
+    if (this.caveGroup) {
+      const caveInView = !isDistant && (
+        cameraFrustum ? (this.caveBounds ? cameraFrustum.intersectsBox(this.caveBounds) : true) : true
+      );
+      if (this.caveGroup.visible !== caveInView) {
+        this.caveGroup.visible = caveInView;
       }
     }
 
@@ -438,13 +531,13 @@ export class TerrainChunk {
       cameraFrustum ? (this.shadowCasterBounds ? cameraFrustum.intersectsBox(this.shadowCasterBounds) : true) : true
     );
 
-    // --- 3. Tree LOD Selection with Hysteresis (Full 3D <= 65m, Impostor > 78m) ---
+    // --- 3. Tree LOD Selection with Hysteresis (Full 3D <= 52m, Impostor > 64m) ---
     let targetLOD = this.activeTreeLOD;
     if (this.activeTreeLOD === null) {
-      targetLOD = distSq <= 65 * 65 ? 0 : 1;
-    } else if (this.activeTreeLOD === 0 && distSq > 78 * 78) {
+      targetLOD = distSq <= 52 * 52 ? 0 : 1;
+    } else if (this.activeTreeLOD === 0 && distSq > 64 * 64) {
       targetLOD = 1;
-    } else if (this.activeTreeLOD === 1 && distSq <= 65 * 65) {
+    } else if (this.activeTreeLOD === 1 && distSq <= 52 * 52) {
       targetLOD = 0;
     }
 
@@ -562,6 +655,8 @@ export class TerrainChunk {
       }
       this.mesh = null;
     }
+
+    this._disposeCaveGroup(scene);
 
     if (this.treeMesh3D) {
       this._disposeTreeMesh(this.treeMesh3D, scene);

@@ -131,6 +131,10 @@ textarea {
   display: none;
 }
 
+#preset-selector[data-count="1"] {
+  max-width: 460px;
+}
+
 #preset-selector[data-count="2"] {
   max-width: 820px;
 }
@@ -198,6 +202,10 @@ textarea {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   width: 100%;
   gap: 16px;
+}
+
+#preset-buttons[data-count="1"] {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 #preset-buttons[data-count="2"] {
@@ -321,6 +329,10 @@ textarea {
   #preset-buttons,
   #preset-buttons[data-count="4"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #preset-buttons[data-count="1"] {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -627,7 +639,7 @@ textarea {
 /* Segmented Tabs */
 .ae-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 2px;
   padding: 2px;
   background: var(--bg-input);
@@ -1077,6 +1089,218 @@ textarea {
   to {
     opacity: 1;
     filter: blur(0);
+  }
+}
+
+/* ============================================================================
+   Marketing Gameplay Recorder HUD
+   ============================================================================ */
+
+#gameplay-recorder-root {
+  position: fixed;
+  top: 10px;
+  left: 78px;
+  z-index: 99991;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  font-family: var(--font-display);
+  pointer-events: none;
+}
+
+.rec-bar,
+.rec-saved-pill,
+.rec-popover {
+  pointer-events: auto;
+}
+
+.rec-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rec-btn,
+.rec-icon-btn,
+.rec-download-btn,
+.rec-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  background: rgba(18, 20, 23, 0.85);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.rec-btn:hover:not(:disabled),
+.rec-icon-btn:hover:not(:disabled),
+.rec-download-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.rec-btn:disabled,
+.rec-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #ef4444;
+  flex-shrink: 0;
+}
+
+.rec-btn.is-recording {
+  background: rgba(127, 29, 29, 0.88);
+  border-color: rgba(248, 113, 113, 0.65);
+}
+
+.rec-btn.is-recording .rec-dot {
+  background: #fca5a5;
+  box-shadow: 0 0 8px #ef4444;
+  animation: recPulse 1s ease-in-out infinite;
+}
+
+.rec-btn.is-paused {
+  background: rgba(113, 63, 18, 0.88);
+  border-color: rgba(251, 191, 36, 0.6);
+}
+
+.rec-btn.is-paused .rec-dot {
+  background: #fbbf24;
+  animation: none;
+}
+
+.rec-timer {
+  font-variant-numeric: tabular-nums;
+  color: #fecaca;
+}
+
+.rec-gear-btn {
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+.rec-gear-btn.is-open {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.rec-saved-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  background: rgba(18, 20, 23, 0.92);
+  border: 1px solid rgba(134, 239, 172, 0.35);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rec-saved-info {
+  color: #86efac;
+  font-variant-numeric: tabular-nums;
+}
+
+.rec-download-btn {
+  padding: 2px 7px;
+  font-size: 11.5px;
+  color: #0b0c0e;
+  background: #f4f4f5;
+  border-color: #f4f4f5;
+}
+
+.rec-download-btn:hover {
+  background: #ffffff;
+  color: #0b0c0e;
+}
+
+.rec-dismiss-btn {
+  padding: 1px 6px;
+  font-size: 13px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.rec-dismiss-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.rec-popover {
+  width: 266px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: rgba(18, 20, 23, 0.95);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+}
+
+.rec-popover-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.rec-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rec-select {
+  padding: 4px 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rec-checkbox-row {
+  cursor: pointer;
+}
+
+.rec-codec-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+@keyframes recPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
   }
 }
 

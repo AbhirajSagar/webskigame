@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 // Pre-allocated scratch vectors and matrices for zero runtime heap allocations in 60 FPS loop
 const _scratchUp = new THREE.Vector3();
@@ -7,11 +8,31 @@ const _scratchForward = new THREE.Vector3();
 const _scratchRight = new THREE.Vector3();
 const _scratchTargetNormal = new THREE.Vector3();
 const _scratchBasisMatrix = new THREE.Matrix4();
-const _scratchSprayPos = new THREE.Vector3();
-const _scratchSprayVel = new THREE.Vector3();
 
-// Snow spray particle capacity
-const MAX_SPRAY_PARTICLES = 120;
+// Pre-allocated scratch math for zero-allocation dual-foot snowboard strap alignment
+const _sbLF = new THREE.Vector3();
+const _sbLT = new THREE.Vector3();
+const _sbLTE = new THREE.Vector3();
+const _sbRF = new THREE.Vector3();
+const _sbRT = new THREE.Vector3();
+const _sbRTE = new THREE.Vector3();
+const _sbMidL = new THREE.Vector3();
+const _sbMidR = new THREE.Vector3();
+const _sbFwd = new THREE.Vector3();
+const _sbUp = new THREE.Vector3();
+const _sbRight = new THREE.Vector3();
+const _sbUpL = new THREE.Vector3();
+const _sbUpR = new THREE.Vector3();
+const _sbAnchor = new THREE.Vector3();
+const _sbDelta = new THREE.Vector3();
+const _sbQuatL = new THREE.Quaternion();
+const _sbQuatR = new THREE.Quaternion();
+const _sbQuatG = new THREE.Quaternion();
+const _sbMat = new THREE.Matrix4();
+const _sbInvG = new THREE.Matrix4();
+
+// Base local offset aligning character boots flush atop board.fbx deck and centered between bindings
+const CHARACTER_BASE_OFFSET = { x: 0.025, y: -0.086, z: -0.03 };
 
 // Transparent 1x1 PNG data URI used to safely intercept missing external author textures
 const DUMMY_PNG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
@@ -19,7 +40,7 @@ const DUMMY_PNG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCA
 /**
  * CharacterModel
  * High-fidelity Third-Person (TPS) rider and snowboard rig.
- * Combines Skateboarding.fbx, Skateboost.fbx, Falling.fbx, and board.fbx into a unified world-space rig.
+ * Combines Skateboarding.fbx, Skateboost.fbx, Falling.fbx, Fall_A_Loop.fbx, Fall_B_Loop.fbx, and board.fbx into a unified world-space rig.
  *
  * Animation States:
  * 1. Cruise ('cruise', from Skateboarding.fbx):
@@ -27,15 +48,14 @@ const DUMMY_PNG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCA
  * 2. Accelerate / Boost ('boost', from Skateboost.fbx):
  *    Triggered when the player presses or holds 'W' / 'ArrowUp' / Sprint / Touch-hold,
  *    showing the rider actively kicking and pumping to accelerate down the mountain.
- * 3. Falling / Airborne ('fall', from Falling.fbx):
+ * 3. Falling / Airborne ('fall', randomly picking Falling.fbx, Fall_A_Loop.fbx, or Fall_B_Loop.fbx):
  *    Triggered when the player is airborne off crests, lips, kickers, or cliffs,
- *    showing the rider flailing in free-fall through the alpine air before touchdown.
+ *    showing the rider looping one of the three free-fall animations until touchdown.
  *
  * Rig Features:
  * - Root-motion normalization: strips linear forward drift so all clips play 100% in-place.
  * - Dynamic roll banking into turns (up to ±20°).
  * - Hockey-stop snowplow braking slide when holding 'S'.
- * - GPU-instanced dynamic snow spray particles.
  * - Real-time soft shadows cast onto the snow.
  */
 export class CharacterModel {
@@ -59,15 +79,22 @@ export class CharacterModel {
     this.board = null;
     this.mixer = null;
     this.actions = {};
+    this._clips = {};
+    this.fallActionKeys = [];
     this.currentAction = null;
     this.currentState = 'cruise'; // 'cruise' | 'boost' | 'fall'
     this.action = null; // Legacy alias for callers referencing .action
     this.isLoaded = false;
 
-    // First-Person (FPS) camera & head tracking
+    // Head & foot bones
     this.headBone = null;
     this.neckBone = null;
     this.headTopBone = null;
+    this.leftFootBone = null;
+    this.boardPivot = null;
+    this.boardTailAnchor = null;
+    this._footCalib = null;
+    this._boardMountState = null;
     this.isFirstPerson = true;
 
     // Dynamic animation and stance state
@@ -78,50 +105,86 @@ export class CharacterModel {
     this.scaleMultiplier = options.scaleMultiplier ?? 1.0;
     this.fallHeightThreshold = options.fallHeightThreshold ?? 1.0; // Height in meters above ground to trigger falling animation
 
-    // Snow spray particle system
-    this.sprayMesh = null;
-    this._sprayPositions = new Float32Array(MAX_SPRAY_PARTICLES * 3);
-    this._sprayVelocities = new Float32Array(MAX_SPRAY_PARTICLES * 3);
-    this._sprayLifetimes = new Float32Array(MAX_SPRAY_PARTICLES);
-    this._sprayMaxLifetimes = new Float32Array(MAX_SPRAY_PARTICLES);
-    this._sprayDummy = new THREE.Object3D();
-
-    this._initSpraySystem();
-
     if (this.scene) {
       this.scene.add(this.group);
     }
   }
 
   /**
-   * Initializes lightweight snow spray instanced particle system.
+   * Consolidates fragmented FBX geometry material groups into one contiguous draw group per material.
+   * Reduces draw calls from hundreds per character rig down to <= material count.
+   * @param {THREE.Mesh} mesh
    * @private
    */
-  _initSpraySystem() {
-    const geo = new THREE.SphereGeometry(0.06, 4, 3);
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.85,
-      depthWrite: false,
-    });
-    this.sprayMesh = new THREE.InstancedMesh(geo, mat, MAX_SPRAY_PARTICLES);
-    this.sprayMesh.layers.set(0); // Renders with world (Camera 2)
-    this.sprayMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    this.sprayMesh.frustumCulled = false;
-    this.sprayMesh.visible = false;
-    this._sprayActive = false;
+  _optimizeMeshGroups(mesh) {
+    const geom = mesh?.geometry;
+    if (!geom || !geom.groups || geom.groups.length <= 1) return;
+    if (geom.morphAttributes && Object.keys(geom.morphAttributes).length > 0) return;
 
-    for (let i = 0; i < MAX_SPRAY_PARTICLES; i++) {
-      this._sprayDummy.position.set(0, -9999, 0);
-      this._sprayDummy.scale.set(0, 0, 0);
-      this._sprayDummy.updateMatrix();
-      this.sprayMesh.setMatrixAt(i, this._sprayDummy.matrix);
+    const groups = geom.groups;
+    const byMat = new Map();
+    let total = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      const matIdx = g.materialIndex ?? 0;
+      let list = byMat.get(matIdx);
+      if (!list) {
+        list = [];
+        byMat.set(matIdx, list);
+      }
+      list.push(g);
+      total += g.count;
     }
-    this.sprayMesh.instanceMatrix.needsUpdate = true;
+    if (groups.length <= byMat.size) return;
 
-    if (this.worldScene) {
-      this.worldScene.add(this.sprayMesh);
+    if (geom.index) {
+      const src = geom.index.array;
+      const dst = new src.constructor(total);
+      geom.clearGroups();
+      let offset = 0;
+      for (const [matIdx, list] of byMat.entries()) {
+        const start = offset;
+        for (let i = 0; i < list.length; i++) {
+          const g = list[i];
+          dst.set(src.subarray(g.start, g.start + g.count), offset);
+          offset += g.count;
+        }
+        geom.addGroup(start, offset - start, matIdx);
+      }
+      geom.setIndex(new THREE.BufferAttribute(dst, 1));
+      return;
+    }
+
+    const attrEntries = Object.entries(geom.attributes);
+    for (let i = 0; i < attrEntries.length; i++) {
+      if (!attrEntries[i][1] || attrEntries[i][1].isInterleavedBufferAttribute) return;
+    }
+
+    for (let a = 0; a < attrEntries.length; a++) {
+      const [attrName, attr] = attrEntries[a];
+      const itemSize = attr.itemSize;
+      const src = attr.array;
+      const dst = new src.constructor(total * itemSize);
+      let vertOffset = 0;
+      for (const list of byMat.values()) {
+        for (let i = 0; i < list.length; i++) {
+          const g = list[i];
+          dst.set(src.subarray(g.start * itemSize, (g.start + g.count) * itemSize), vertOffset * itemSize);
+          vertOffset += g.count;
+        }
+      }
+      geom.setAttribute(attrName, new THREE.BufferAttribute(dst, itemSize, attr.normalized));
+    }
+
+    geom.clearGroups();
+    let vertStart = 0;
+    for (const [matIdx, list] of byMat.entries()) {
+      let count = 0;
+      for (let i = 0; i < list.length; i++) {
+        count += list[i].count;
+      }
+      geom.addGroup(vertStart, count, matIdx);
+      vertStart += count;
     }
   }
 
@@ -150,7 +213,112 @@ export class CharacterModel {
   }
 
   /**
-   * Loads Skateboarding.fbx, Skateboost.fbx, Falling.fbx, and board.fbx in parallel.
+   * Collects sampled vertex indices bound to foot/toe bones so clip floor correction
+   * checks both boots accurately across every animation frame.
+   * @param {THREE.Object3D} root
+   * @returns {Array<{mesh: THREE.SkinnedMesh, indices: number[]}>}
+   * @private
+   */
+  _collectFootSamples(root) {
+    const samples = [];
+    root.traverse((c) => {
+      if (!c.isSkinnedMesh || !c.skeleton) return;
+      const footBoneIndices = new Set();
+      c.skeleton.bones.forEach((b, idx) => {
+        if (/foot|toe/i.test(b.name)) {
+          footBoneIndices.add(idx);
+        }
+      });
+      if (footBoneIndices.size === 0) return;
+
+      const skinIdx = c.geometry.attributes.skinIndex;
+      const skinW = c.geometry.attributes.skinWeight;
+      if (!skinIdx || !skinW) return;
+
+      const indices = [];
+      for (let k = 0; k < skinIdx.count; k += 8) {
+        if (
+          (footBoneIndices.has(skinIdx.getX(k)) && skinW.getX(k) > 0.25) ||
+          (footBoneIndices.has(skinIdx.getY(k)) && skinW.getY(k) > 0.25) ||
+          (footBoneIndices.has(skinIdx.getZ(k)) && skinW.getZ(k) > 0.25) ||
+          (footBoneIndices.has(skinIdx.getW(k)) && skinW.getW(k) > 0.25)
+        ) {
+          indices.push(k);
+        }
+      }
+      if (indices.length > 0) {
+        samples.push({ mesh: c, indices });
+      }
+    });
+    return samples;
+  }
+
+  /**
+   * Ensures neither boot sole drops below `targetFloorY` (top of the snowboard deck)
+   * at any keyframe of an animation clip by lifting mixamorigHips.position.y smoothly.
+   * @param {THREE.AnimationClip} clip
+   * @param {number} targetFloorY
+   * @param {number} charScale
+   * @private
+   */
+  _fixClipFootFloor(clip, targetFloorY, charScale) {
+    if (!this.character || !clip || !clip.tracks || charScale <= 0) return;
+    const posTrack = clip.tracks.find((t) => t.name.includes('position'));
+    if (!posTrack || posTrack.times.length === 0) return;
+
+    const samples = this._footSamples || (this._footSamples = this._collectFootSamples(this.character));
+    if (samples.length === 0) return;
+
+    const tempMixer = new THREE.AnimationMixer(this.character);
+    const act = tempMixer.clipAction(clip);
+    act.play();
+
+    const v = new THREE.Vector3();
+    const n = posTrack.times.length;
+    const lifts = new Float32Array(n);
+
+    for (let i = 0; i < n; i++) {
+      tempMixer.setTime(posTrack.times[i]);
+      this.character.updateMatrixWorld(true);
+
+      let minY = Infinity;
+      for (let s = 0; s < samples.length; s++) {
+        const { mesh, indices } = samples[s];
+        const pos = mesh.geometry.attributes.position;
+        for (let j = 0; j < indices.length; j++) {
+          const k = indices[j];
+          v.fromBufferAttribute(pos, k);
+          mesh.applyBoneTransform(k, v);
+          v.applyMatrix4(mesh.matrixWorld);
+          if (v.y < minY) minY = v.y;
+        }
+      }
+
+      if (minY < targetFloorY) {
+        lifts[i] = (targetFloorY - minY) / charScale;
+      }
+    }
+
+    const smoothed = new Float32Array(lifts);
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < n; i++) {
+        const prev = smoothed[(i - 1 + n) % n];
+        const curr = smoothed[i];
+        const next = smoothed[(i + 1) % n];
+        smoothed[i] = Math.max(lifts[i], (prev + curr * 2 + next) * 0.25);
+      }
+    }
+
+    for (let i = 0; i < n; i++) {
+      posTrack.values[i * 3 + 1] += smoothed[i];
+    }
+
+    tempMixer.stopAllAction();
+    tempMixer.uncacheRoot(this.character);
+  }
+
+  /**
+   * Loads Skateboarding.fbx, Skateboost.fbx, Falling.fbx, Fall_A_Loop.fbx, Fall_B_Loop.fbx, and board.fbx in parallel.
    * Pre-processes animation clips, binds materials, and initializes animation mixer.
    * @returns {Promise<THREE.Group>}
    */
@@ -168,150 +336,30 @@ export class CharacterModel {
     const charUrl = `/models/Skateboarding.fbx?t=${timestamp}`;
     const boardUrl = `/models/board.fbx?t=${timestamp}`;
     const fallUrl = `/models/Falling.fbx?t=${timestamp}`;
+    const fallAUrl = `/models/Fall_A_Loop.fbx?t=${timestamp}`;
+    const fallBUrl = `/models/Fall_B_Loop.fbx?t=${timestamp}`;
     const boostUrl = `/models/Skateboost.fbx?t=${timestamp}`;
 
     loader.setResourcePath('/models/');
 
-    const loadCharPromise = new Promise((resolve) => {
-      loader.load(charUrl, (fbx) => resolve(fbx), undefined, (err) => {
-        console.warn('CharacterModel: Failed to load Skateboarding.fbx:', err);
+    const loadFbx = (url, label) => new Promise((resolve) => {
+      loader.load(url, (fbx) => resolve(fbx), undefined, (err) => {
+        console.warn(`CharacterModel: Failed to load ${label}:`, err);
         resolve(null);
       });
     });
 
-    const loadBoardPromise = new Promise((resolve) => {
-      loader.load(boardUrl, (fbx) => resolve(fbx), undefined, (err) => {
-        console.warn('CharacterModel: Failed to load board.fbx:', err);
-        resolve(null);
-      });
-    });
-
-    const loadFallPromise = new Promise((resolve) => {
-      loader.load(fallUrl, (fbx) => resolve(fbx), undefined, (err) => {
-        console.warn('CharacterModel: Failed to load Falling.fbx:', err);
-        resolve(null);
-      });
-    });
-
-    const loadBoostPromise = new Promise((resolve) => {
-      loader.load(boostUrl, (fbx) => resolve(fbx), undefined, (err) => {
-        console.warn('CharacterModel: Failed to load Skateboost.fbx:', err);
-        resolve(null);
-      });
-    });
-
-    const [charFbx, boardFbx, fallFbx, boostFbx] = await Promise.all([
-      loadCharPromise,
-      loadBoardPromise,
-      loadFallPromise,
-      loadBoostPromise,
+    const [charFbx, boardFbx, fallFbx, fallAFbx, fallBFbx, boostFbx] = await Promise.all([
+      loadFbx(charUrl, 'Skateboarding.fbx'),
+      loadFbx(boardUrl, 'board.fbx'),
+      loadFbx(fallUrl, 'Falling.fbx'),
+      loadFbx(fallAUrl, 'Fall_A_Loop.fbx'),
+      loadFbx(fallBUrl, 'Fall_B_Loop.fbx'),
+      loadFbx(boostUrl, 'Skateboost.fbx'),
     ]);
 
-    if (charFbx) 
-    {
-      this.character = charFbx;
-      this.character.name = 'SkaterCharacter';
-
-      let maxMeshScale = 1.0;
-      this.character.traverse((child) => {
-        if (child.isMesh) {
-          maxMeshScale = Math.max(maxMeshScale, child.scale.x, child.scale.y, child.scale.z);
-        }
-      });
-      const unitScale = maxMeshScale >= 50.0 ? 0.01 : 1.0;
-      const finalScale = unitScale * this.scaleMultiplier;
-      this.character.scale.set(finalScale, finalScale, finalScale);
-      // Anchor boots flush onto snowboard deck and center stance symmetrically between bindings
-      this.character.position.set(
-        -0.02 * this.scaleMultiplier,
-        -0.245 * this.scaleMultiplier,
-        -0.23 * this.scaleMultiplier
-      );
-
-      this.character.traverse((child) => {
-        if (child.isMesh) {
-          child.castShadow = false;
-          child.receiveShadow = false;
-
-          if (child.material) {
-            const mats = Array.isArray(child.material) ? child.material : [child.material];
-            mats.forEach((m) => {
-              if (!m) return;
-              m.side = THREE.FrontSide;
-
-              // Safely clean up missing author textures that were routed to dummy 1x1 data
-              ['map', 'normalMap', 'specularMap', 'bumpMap', 'emissiveMap'].forEach((slot) => {
-                if (m[slot]) {
-                  if (!m[slot].image || (m[slot].image.width && m[slot].image.width <= 1)) {
-                    m[slot].dispose();
-                    m[slot] = null;
-                  } else {
-                    m[slot].colorSpace = THREE.SRGBColorSpace;
-                  }
-                }
-              });
-
-              // Materials are preserved 100% as authored in the FBX file without overriding colors
-              m.needsUpdate = true;
-            });
-          }
-        }
-      });
-
-      // 2. Setup Animation Mixer & Actions
-      this.mixer = new THREE.AnimationMixer(this.character);
-
-      // (a) Cruise Clip (Skateboarding.fbx)
-      if (this.character.animations && this.character.animations.length > 0) {
-        const cruiseClip = this.character.animations[0];
-        cruiseClip.name = 'Cruise';
-        this._fixRootMotion(cruiseClip);
-        this.actions.cruise = this.mixer.clipAction(cruiseClip);
-      }
-
-      // (b) Boost Clip (Skateboost.fbx)
-      if (boostFbx && boostFbx.animations && boostFbx.animations.length > 0) {
-        const boostClip = boostFbx.animations[0];
-        boostClip.name = 'Skateboost';
-        this._fixRootMotion(boostClip);
-        this.actions.boost = this.mixer.clipAction(boostClip);
-      }
-
-      // (c) Falling Clip (Falling.fbx)
-      if (fallFbx && fallFbx.animations && fallFbx.animations.length > 0) {
-        const fallClip = fallFbx.animations[0];
-        fallClip.name = 'Falling';
-        this.actions.fall = this.mixer.clipAction(fallClip);
-      }
-
-      // Initialize all actions with LoopRepeat and start in Cruise state
-      for (const [key, act] of Object.entries(this.actions)) 
-      {
-        if (!act) continue;
-
-        act.setLoop(THREE.LoopRepeat);
-        act.play();
-        act.setEffectiveWeight(key === 'cruise' ? 1.0 : 0.0);
-      }
-
-      this.currentAction = this.actions.cruise;
-      this.currentState = 'cruise';
-      this.action = this.currentAction;
-
-      // Locate head & neck bones for First-Person (FPS) camera tracking
-      this.headBone = this.character.getObjectByName('mixamorigHead') || null;
-      this.neckBone = this.character.getObjectByName('mixamorigNeck') || null;
-      this.headTopBone = this.character.getObjectByName('mixamorigHeadTop_End') || null;
-      
-      if (this.headBone && this.isFirstPerson) {
-        this.headBone.scale.set(0.0001, 0.0001, 0.0001);
-      }
-
-      this.group.add(this.character);
-      this._setupCharacterLayers(this.character);
-    }
-
-    // 3. Setup Snowboard Mesh
+    // 2. Setup Snowboard Mesh first so we know exact board deck top height for foot anchoring
+    let boardTopY = 0.03 * this.scaleMultiplier;
     if (boardFbx) {
       this.board = boardFbx;
       this.board.name = 'SnowboardMesh';
@@ -323,14 +371,17 @@ export class CharacterModel {
         }
       });
       const boardUnitScale = boardMaxScale >= 50.0 ? 0.01 : 1.0;
+      this._boardUnitScale = boardUnitScale;
       const finalBoardScale = boardUnitScale * this.scaleMultiplier;
       this.board.scale.set(finalBoardScale, finalBoardScale, finalBoardScale);
+      this.board.position.set(0, 0, 0);
 
       this.board.updateMatrixWorld(true);
       const bbox = new THREE.Box3().setFromObject(this.board);
       const center = new THREE.Vector3();
       bbox.getCenter(center);
       this.board.position.set(-center.x, -bbox.min.y, -center.z);
+      boardTopY = bbox.max.y - bbox.min.y;
 
       this.board.traverse((child) => {
         if (child.isMesh) {
@@ -361,12 +412,307 @@ export class CharacterModel {
         }
       });
 
-      this.group.add(this.board);
-      this._setupCharacterLayers(this.board);
+      this.boardPivot = new THREE.Group();
+      this.boardPivot.name = 'BoardPivot';
+      this.boardPivot.position.set(0, boardTopY, 0);
+      this.board.position.set(-center.x, -bbox.max.y, -center.z);
+      this.boardPivot.add(this.board);
+
+      this.boardTailAnchor = new THREE.Object3D();
+      this.boardTailAnchor.name = 'BoardTailAnchor';
+      this.boardTailAnchor.position.set(0, -boardTopY * 0.5, -0.92 * this.scaleMultiplier);
+      this.boardPivot.add(this.boardTailAnchor);
+
+      this.group.add(this.boardPivot);
+      this._setupCharacterLayers(this.boardPivot);
+    }
+
+    if (charFbx) 
+    {
+      this.character = charFbx;
+      this.character.name = 'SkaterCharacter';
+
+      let maxMeshScale = 1.0;
+      this.character.traverse((child) => {
+        if (child.isMesh) {
+          maxMeshScale = Math.max(maxMeshScale, child.scale.x, child.scale.y, child.scale.z);
+        }
+      });
+      const unitScale = maxMeshScale >= 50.0 ? 0.01 : 1.0;
+      this._charUnitScale = unitScale;
+      const finalScale = unitScale * this.scaleMultiplier;
+      this.character.scale.set(finalScale, finalScale, finalScale);
+      // Anchor boots flush onto snowboard deck and center stance symmetrically between bindings
+      this.character.position.set(
+        CHARACTER_BASE_OFFSET.x * this.scaleMultiplier,
+        CHARACTER_BASE_OFFSET.y * this.scaleMultiplier,
+        CHARACTER_BASE_OFFSET.z * this.scaleMultiplier
+      );
+      this.character.updateMatrixWorld(true);
+
+      this.character.traverse((child) => {
+        if (child.isMesh) {
+          child.castShadow = false;
+          child.receiveShadow = false;
+
+          if (child.material) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            mats.forEach((m) => {
+              if (!m) return;
+              m.side = THREE.FrontSide;
+
+              // Safely clean up missing author textures that were routed to dummy 1x1 data
+              ['map', 'normalMap', 'specularMap', 'bumpMap', 'emissiveMap'].forEach((slot) => {
+                if (m[slot]) {
+                  if (!m[slot].image || (m[slot].image.width && m[slot].image.width <= 1)) {
+                    m[slot].dispose();
+                    m[slot] = null;
+                  } else {
+                    m[slot].colorSpace = THREE.SRGBColorSpace;
+                  }
+                }
+              });
+
+              // Materials are preserved 100% as authored in the FBX file without overriding colors
+              m.needsUpdate = true;
+            });
+          }
+
+          this._optimizeMeshGroups(child);
+        }
+      });
+
+      // 3. Setup Animation Mixer & Actions (clamping boot soles above boardTopY)
+      const targetFootFloorY = boardTopY + 0.008 * this.scaleMultiplier;
+
+      // (a) Cruise Clip (Skateboarding.fbx)
+      if (this.character.animations && this.character.animations.length > 0) {
+        const cruiseClip = this.character.animations[0];
+        cruiseClip.name = 'Cruise';
+        this._fixRootMotion(cruiseClip);
+        this._fixClipFootFloor(cruiseClip, targetFootFloorY, finalScale);
+        this._clips.cruise = cruiseClip;
+      }
+
+      // (b) Boost Clip (Skateboost.fbx)
+      if (boostFbx && boostFbx.animations && boostFbx.animations.length > 0) {
+        const boostClip = boostFbx.animations[0];
+        boostClip.name = 'Skateboost';
+        this._fixRootMotion(boostClip);
+        this._fixClipFootFloor(boostClip, targetFootFloorY, finalScale);
+        this._clips.boost = boostClip;
+      }
+
+      // (c) Falling Clips (Falling.fbx, Fall_A_Loop.fbx & Fall_B_Loop.fbx)
+      this.fallActionKeys = [];
+      const registerFallClip = (fbx, key, clipName, fixRoot = true) => {
+        if (fbx?.animations?.length > 0) {
+          const clip = fbx.animations[0];
+          clip.name = clipName;
+          if (fixRoot) this._fixRootMotion(clip);
+          this._fixClipFootFloor(clip, targetFootFloorY, finalScale);
+          this._clips[key] = clip;
+          this.fallActionKeys.push(key);
+        }
+      };
+      registerFallClip(fallFbx, 'fall', 'Falling', false);
+      registerFallClip(fallAFbx, 'fallA', 'FallALoop', true);
+      registerFallClip(fallBFbx, 'fallB', 'FallBLoop', true);
+
+      this._footSamples = null;
+      this.mixer = new THREE.AnimationMixer(this.character);
+      if (this._clips.cruise) this.actions.cruise = this.mixer.clipAction(this._clips.cruise);
+      if (this._clips.boost) this.actions.boost = this.mixer.clipAction(this._clips.boost);
+      for (const fallKey of this.fallActionKeys) {
+        this.actions[fallKey] = this.mixer.clipAction(this._clips[fallKey]);
+      }
+
+      // Initialize all actions with LoopRepeat and start in Cruise state
+      for (const [key, act] of Object.entries(this.actions)) 
+      {
+        if (!act) continue;
+
+        act.setLoop(THREE.LoopRepeat);
+        act.play();
+        act.setEffectiveWeight(key === 'cruise' ? 1.0 : 0.0);
+      }
+
+      this.currentAction = this.actions.cruise;
+      this.currentState = 'cruise';
+      this.action = this.currentAction;
+
+      // Locate head & neck bones for First-Person (FPS) camera tracking
+      this.headBone = this.character.getObjectByName('mixamorigHead') || null;
+      this.neckBone = this.character.getObjectByName('mixamorigNeck') || null;
+      this.headTopBone = this.character.getObjectByName('mixamorigHeadTop_End') || null;
+      
+      if (this.headBone && this.isFirstPerson) {
+        this.headBone.scale.set(0.0001, 0.0001, 0.0001);
+      }
+
+      this.group.add(this.character);
+      this._setupCharacterLayers(this.character);
+
+      // Calibrate dual-foot strap alignment at cruise t=0 so the board stays strapped to both feet without boot clipping
+      this.leftFootBone = this.character.getObjectByName('mixamorigLeftFoot') || null;
+      const footBones = CharacterModel._extractFootBones(this.character);
+      if (footBones.lf && footBones.rf && this.boardPivot) {
+        this.mixer.setTime(0);
+        this.group.updateMatrixWorld(true);
+        const qLF0 = footBones.lf.getWorldQuaternion(new THREE.Quaternion());
+        const qRF0 = footBones.rf.getWorldQuaternion(new THREE.Quaternion());
+        this._footCalib = {
+          upLocalLF: new THREE.Vector3(0, 1, 0).applyQuaternion(qLF0.clone().invert()),
+          upLocalRF: new THREE.Vector3(0, 1, 0).applyQuaternion(qRF0.clone().invert()),
+          fwdLocalLF: new THREE.Vector3(0, 0, 1).applyQuaternion(qLF0.clone().invert()),
+        };
+        this._boardMountState = {
+          group: this.group,
+          character: this.character,
+          boardPivot: this.boardPivot,
+          scaleFactor: this.scaleMultiplier,
+          footCalib: this._footCalib,
+          bones: footBones,
+        };
+        CharacterModel.updateRigBoardMount(this._boardMountState, 'cruise');
+      }
     }
 
     this.isLoaded = true;
     return this.group;
+  }
+
+  /**
+   * Locates the left/right foot & toe bones on a Mixamo character skeleton.
+   * @param {THREE.Object3D} root
+   * @private
+   */
+  static _extractFootBones(root) {
+    return {
+      lf: root.getObjectByName('mixamorigLeftFoot') || null,
+      lt: root.getObjectByName('mixamorigLeftToeBase') || null,
+      lte: root.getObjectByName('mixamorigLeftToe_End') || null,
+      rf: root.getObjectByName('mixamorigRightFoot') || null,
+      rt: root.getObjectByName('mixamorigRightToeBase') || null,
+      rte: root.getObjectByName('mixamorigRightToe_End') || null,
+    };
+  }
+
+  /**
+   * Aligns `boardPivot` cleanly beneath the rider's feet in `group`-local space so
+   * the snowboard stays strapped onto boots in every animation with zero boot clipping.
+   * Zero per-frame heap allocations.
+   * @param {Object} mountState
+   * @param {string} [state='cruise']
+   */
+  static updateRigBoardMount(mountState, state = 'cruise') {
+    if (!mountState?.boardPivot || !mountState?.footCalib || !mountState?.bones) return;
+    const { group, boardPivot, footCalib, bones } = mountState;
+    const { lf, lt, lte, rf, rt, rte } = bones;
+    if (!lf || !lt || !rf || !rt) return;
+
+    const s = mountState.scaleFactor || 1.0;
+    _sbInvG.copy(group.matrixWorld).invert();
+    group.getWorldQuaternion(_sbQuatG).invert();
+
+    const toGroupPos = (bone, out) => {
+      bone.getWorldPosition(out);
+      out.applyMatrix4(_sbInvG);
+      return out;
+    };
+    const toGroupQuat = (bone, out) => {
+      bone.getWorldQuaternion(out);
+      out.premultiply(_sbQuatG);
+      return out;
+    };
+
+    toGroupPos(lf, _sbLF);
+    toGroupPos(lt, _sbLT);
+    toGroupPos(lte || lt, _sbLTE);
+    toGroupPos(rf, _sbRF);
+    toGroupPos(rt, _sbRT);
+    toGroupPos(rte || rt, _sbRTE);
+    toGroupQuat(lf, _sbQuatL);
+    toGroupQuat(rf, _sbQuatR);
+
+    _sbUpL.copy(footCalib.upLocalLF).applyQuaternion(_sbQuatL);
+    _sbUpR.copy(footCalib.upLocalRF).applyQuaternion(_sbQuatR);
+
+    const projAlongUp = (pt) => _sbDelta.subVectors(pt, _sbAnchor).dot(_sbUp);
+    const footClearance = (pt, offset) => projAlongUp(pt) - offset * s;
+
+    if (state === 'boost') {
+      _sbFwd.copy(footCalib.fwdLocalLF).applyQuaternion(_sbQuatL).normalize();
+      _sbUp.copy(_sbUpL).normalize();
+      _sbRight.crossVectors(_sbUp, _sbFwd).normalize();
+
+      _sbMidL.copy(_sbLF).lerp(_sbLT, 0.5);
+      _sbAnchor.copy(_sbMidL).addScaledVector(_sbFwd, -0.18 * s);
+
+      let minP = Math.min(
+        footClearance(_sbLT, 0.045),
+        footClearance(_sbLTE, 0.032),
+        footClearance(_sbLF, 0.145)
+      );
+      const latR = Math.abs(_sbDelta.subVectors(_sbRT, _sbAnchor).dot(_sbRight));
+      if (latR < 0.28 * s) {
+        minP = Math.min(
+          minP,
+          footClearance(_sbRT, 0.045),
+          footClearance(_sbRTE, 0.032),
+          footClearance(_sbRF, 0.145)
+        );
+      }
+      _sbAnchor.addScaledVector(_sbUp, minP - 0.008 * s);
+    } else {
+      _sbMidL.copy(_sbLF).lerp(_sbLT, 0.55);
+      _sbMidR.copy(_sbRF).lerp(_sbRT, 0.55);
+      _sbFwd.subVectors(_sbMidL, _sbMidR);
+      if (_sbFwd.lengthSq() < 1e-5) _sbFwd.set(0, 0, 1);
+      _sbFwd.normalize();
+
+      _sbUp.addVectors(_sbUpL, _sbUpR).normalize();
+      _sbUp.addScaledVector(_sbFwd, -_sbUp.dot(_sbFwd));
+      if (_sbUp.lengthSq() < 1e-5) _sbUp.set(0, 1, 0);
+      _sbUp.normalize();
+      _sbRight.crossVectors(_sbUp, _sbFwd).normalize();
+
+      _sbAnchor.addVectors(_sbMidL, _sbMidR).multiplyScalar(0.5);
+      const minP = Math.min(
+        footClearance(_sbLT, 0.045),
+        footClearance(_sbLTE, 0.032),
+        footClearance(_sbLF, 0.145),
+        footClearance(_sbRT, 0.045),
+        footClearance(_sbRTE, 0.032),
+        footClearance(_sbRF, 0.145)
+      );
+      _sbAnchor.addScaledVector(_sbUp, minP - 0.008 * s);
+    }
+
+    _sbMat.makeBasis(_sbRight, _sbUp, _sbFwd);
+    boardPivot.quaternion.setFromRotationMatrix(_sbMat);
+    boardPivot.position.copy(_sbAnchor);
+    boardPivot.updateMatrixWorld(true);
+  }
+
+  /**
+   * Resolves the AnimationAction for a logical state ('cruise' | 'boost' | 'fall'),
+   * selecting randomly between Fall A Loop and Fall B Loop when entering free fall.
+   * @param {Object<string, THREE.AnimationAction>} actions
+   * @param {string[]} [fallKeys=[]]
+   * @param {'cruise'|'boost'|'fall'} state
+   * @returns {THREE.AnimationAction|null}
+   */
+  static pickActionForState(actions, fallKeys, state) {
+    if (!actions) return null;
+    if (state === 'fall') {
+      if (fallKeys && fallKeys.length > 0) {
+        const key = fallKeys[Math.floor(Math.random() * fallKeys.length)];
+        if (actions[key]) return actions[key];
+      }
+      return actions.fall || actions.fallA || actions.fallB || null;
+    }
+    return actions[state] || null;
   }
 
   /**
@@ -375,7 +721,7 @@ export class CharacterModel {
    * @param {number} [duration=0.25]
    */
   fadeToAction(name, duration = 0.25) {
-    const nextAction = this.actions[name];
+    const nextAction = CharacterModel.pickActionForState(this.actions, this.fallActionKeys, name);
     if (!nextAction || nextAction === this.currentAction) return;
 
     const prevAction = this.currentAction;
@@ -402,9 +748,6 @@ export class CharacterModel {
     if (this.group) {
       this.group.visible = visible;
     }
-    if (this.sprayMesh) {
-      this.sprayMesh.visible = visible;
-    }
   }
 
   /**
@@ -415,22 +758,28 @@ export class CharacterModel {
     if (typeof multiplier !== 'number' || multiplier <= 0) return;
     this.scaleMultiplier = multiplier;
     if (this.character) {
-      const s = 0.01 * this.scaleMultiplier;
+      const s = (this._charUnitScale ?? 0.01) * this.scaleMultiplier;
       this.character.scale.set(s, s, s);
       this.character.position.set(
-        -0.02 * this.scaleMultiplier,
-        -0.245 * this.scaleMultiplier,
-        -0.23 * this.scaleMultiplier
+        CHARACTER_BASE_OFFSET.x * this.scaleMultiplier,
+        CHARACTER_BASE_OFFSET.y * this.scaleMultiplier,
+        CHARACTER_BASE_OFFSET.z * this.scaleMultiplier
       );
     }
     if (this.board) {
-      const s = 0.01 * this.scaleMultiplier;
+      const s = (this._boardUnitScale ?? 0.01) * this.scaleMultiplier;
       this.board.scale.set(s, s, s);
+      this.board.position.set(0, 0, 0);
       this.board.updateMatrixWorld(true);
       const bbox = new THREE.Box3().setFromObject(this.board);
       const center = new THREE.Vector3();
       bbox.getCenter(center);
-      this.board.position.set(-center.x, -bbox.min.y, -center.z);
+      this.board.position.set(-center.x, -bbox.max.y, -center.z);
+    }
+    if (this._boardMountState) {
+      this._boardMountState.scaleFactor = this.scaleMultiplier;
+      this.group.updateMatrixWorld(true);
+      CharacterModel.updateRigBoardMount(this._boardMountState, this.currentState);
     }
   }
 
@@ -470,6 +819,158 @@ export class CharacterModel {
   }
 
   /**
+   * Clones the loaded character + snowboard rig for third-person world-space AI racers on Layer 0.
+   * Reuses loaded FBX geometries and animation clips with isolated Skeleton, AnimationMixer, and tinted materials.
+   * @param {Object} [theme={}]
+   * @param {string|number} [theme.jacket]
+   * @param {string|number} [theme.pants]
+   * @param {string|number} [theme.accent]
+   * @param {string|number} [theme.board]
+   * @param {string|number} [theme.goggles]
+   * @returns {Object|null}
+   */
+  createWorldClone(theme = {}, worldScale = 2.2) {
+    if (!this.isLoaded || !this.character) return null;
+
+    const group = new THREE.Group();
+    group.name = 'RacerWorldRig';
+    group.layers.set(0);
+    group.scale.setScalar(worldScale);
+
+    // Ensure source headBone is normal scale before cloning skeleton transforms
+    const prevHeadScale = this.headBone ? this.headBone.scale.clone() : null;
+    if (this.headBone) {
+      this.headBone.scale.set(1.0, 1.0, 1.0);
+    }
+
+    const clonedChar = SkeletonUtils.clone(this.character);
+    clonedChar.name = 'RacerCharacter';
+
+    if (this.headBone && prevHeadScale) {
+      this.headBone.scale.copy(prevHeadScale);
+    }
+
+    const tintMaterialSlot = (mat) => {
+      if (!mat) return mat;
+      const c = mat.clone();
+      const name = (c.name || '').toLowerCase();
+      if (name === 'jacket' && theme.jacket) {
+        c.color.set(theme.jacket);
+      } else if (name === 'pants' && theme.pants) {
+        c.color.set(theme.pants);
+      } else if ((name === 'coated_blue' || name === 'coated_green') && theme.accent) {
+        c.color.set(theme.accent);
+      } else if ((name === 'glass_pink' || name.includes('goggles')) && theme.goggles) {
+        c.color.set(theme.goggles);
+      }
+      c.needsUpdate = true;
+      return c;
+    };
+
+    clonedChar.traverse((child) => {
+      child.layers.set(0);
+      if (child.isMesh) {
+        child.castShadow = true;
+        child.receiveShadow = false;
+        child.frustumCulled = true;
+        if (child.material) {
+          child.material = Array.isArray(child.material)
+            ? child.material.map(tintMaterialSlot)
+            : tintMaterialSlot(child.material);
+        }
+      }
+    });
+
+    const headBone = clonedChar.getObjectByName('mixamorigHead') || null;
+    if (headBone) {
+      headBone.scale.set(1.0, 1.0, 1.0);
+    }
+    const leftFootBone = clonedChar.getObjectByName('mixamorigLeftFoot') || null;
+    group.add(clonedChar);
+
+    const boardPivot = new THREE.Group();
+    boardPivot.name = 'RacerBoardPivot';
+    boardPivot.layers.set(0);
+
+    let clonedBoard = null;
+    if (this.board) {
+      clonedBoard = this.board.clone();
+      clonedBoard.name = 'RacerBoard';
+      clonedBoard.traverse((child) => {
+        child.layers.set(0);
+        if (child.isMesh) {
+          child.castShadow = true;
+          child.receiveShadow = false;
+          if (child.material) {
+            const tintBoardMat = (mat) => {
+              if (!mat) return mat;
+              const c = mat.clone();
+              if ((c.name || '').toLowerCase() === 'white' && theme.board) {
+                c.color.set(theme.board);
+              }
+              c.needsUpdate = true;
+              return c;
+            };
+            child.material = Array.isArray(child.material)
+              ? child.material.map(tintBoardMat)
+              : tintBoardMat(child.material);
+          }
+        }
+      });
+      boardPivot.add(clonedBoard);
+    }
+
+    const tailAnchor = new THREE.Object3D();
+    tailAnchor.name = 'BoardTailAnchor';
+    tailAnchor.layers.set(0);
+    tailAnchor.position.set(0, -0.015, -0.92);
+    boardPivot.add(tailAnchor);
+    group.add(boardPivot);
+
+    const mixer = new THREE.AnimationMixer(clonedChar);
+    const actions = {};
+    for (const [key, clip] of Object.entries(this._clips)) {
+      if (!clip) continue;
+      const act = mixer.clipAction(clip);
+      act.setLoop(THREE.LoopRepeat);
+      act.play();
+      act.setEffectiveWeight(key === 'cruise' ? 1.0 : 0.0);
+      actions[key] = act;
+    }
+
+    const mountState = this._footCalib ? {
+      group,
+      character: clonedChar,
+      boardPivot,
+      scaleFactor: 1.0,
+      footCalib: this._footCalib,
+      bones: CharacterModel._extractFootBones(clonedChar),
+    } : null;
+
+    if (mountState) {
+      mixer.setTime(0);
+      group.updateMatrixWorld(true);
+      CharacterModel.updateRigBoardMount(mountState, 'cruise');
+    }
+
+    return {
+      group,
+      character: clonedChar,
+      board: clonedBoard,
+      boardPivot,
+      boardTailAnchor: tailAnchor,
+      mountState,
+      headBone,
+      leftFootBone,
+      mixer,
+      actions,
+      fallActionKeys: [...this.fallActionKeys],
+      currentAction: actions.cruise || null,
+      currentState: 'cruise',
+    };
+  }
+
+  /**
    * Assigns character and snowboard mesh hierarchy to Layer 1 for the 1st camera.
    * @param {THREE.Object3D} root
    * @private
@@ -493,7 +994,6 @@ export class CharacterModel {
     const isSkiMode = player.mode === 'ski';
     this.setVisible(isSkiMode);
     if (!isSkiMode) {
-      this._clearSpray();
       return;
     }
 
@@ -613,158 +1113,25 @@ export class CharacterModel {
       this.mixer.update(dt);
     }
 
-    // 9. Snow Spray Particle Update
-    this._updateSpray(dt, player);
-
-    // 10. First-Person Mode Bone Scale & Matrix Sync
+    // 9. First-Person Mode Bone Scale & Matrix Sync
     if (this.headBone) {
       if (this.isFirstPerson) {
-        this.headBone.scale.set(0.0001, 0.0001, 0.0001);
+        if (this.headBone.scale.x > 0.01) {
+          this.headBone.scale.set(0.0001, 0.0001, 0.0001);
+        }
       } else if (this.headBone.scale.x < 0.5) {
         this.headBone.scale.set(1.0, 1.0, 1.0);
       }
     }
     this.group.updateMatrixWorld(true);
-  }
-
-  /**
-   * Spawns and simulates snow spray particles behind the board tail.
-   * @private
-   */
-  _updateSpray(dt, player) {
-    if (!this.sprayMesh) return;
-
-    const isGrounded = player.isGrounded;
-    const speed = player.speed || 0;
-    const isCarving = Math.abs(this.currentBankAngle) > 0.08;
-    const isBoosting = this.currentState === 'boost';
-
-    const isSpawning = isGrounded && speed > 2.0 && player.isPlaying;
-    if (!isSpawning && !this._sprayActive) {
-      return;
-    }
-
-    if (isSpawning) {
-      const highSpeedRatio = Math.min(1.0, speed / 50.0);
-      const spawnCount = isCarving
-        ? (speed > 35 ? 6 : 4)
-        : (isBoosting ? 4 : (speed > 25 ? 3 : (speed > 14 ? 2 : 1)));
-
-      _scratchSprayPos.set(0, 0.05, -0.85).applyMatrix4(this.group.matrixWorld);
-
-      for (let s = 0; s < spawnCount; s++) {
-        const spreadX = (Math.random() - 0.5) * (0.6 + highSpeedRatio * 0.45);
-        const spreadY = 0.8 + Math.random() * (isBoosting ? 1.6 : 1.2) + highSpeedRatio * 0.9;
-        const spreadZ = -0.4 - Math.random() * (speed * 0.11);
-
-        _scratchSprayVel.set(spreadX, spreadY, spreadZ).applyQuaternion(this.group.quaternion);
-
-        this._spawnParticle(
-          _scratchSprayPos.x + (Math.random() - 0.5) * 0.2,
-          _scratchSprayPos.y,
-          _scratchSprayPos.z + (Math.random() - 0.5) * 0.2,
-          _scratchSprayVel.x,
-          _scratchSprayVel.y,
-          _scratchSprayVel.z,
-          0.38 + Math.random() * (0.28 + highSpeedRatio * 0.25)
-        );
-      }
-    }
-
-    let needsUpdate = false;
-
-    for (let i = 0; i < MAX_SPRAY_PARTICLES; i++) {
-      if (this._sprayLifetimes[i] > 0) {
-        this._sprayLifetimes[i] -= dt;
-
-        const idx = i * 3;
-        this._sprayPositions[idx] += this._sprayVelocities[idx] * dt;
-        this._sprayPositions[idx + 1] += this._sprayVelocities[idx + 1] * dt;
-        this._sprayPositions[idx + 2] += this._sprayVelocities[idx + 2] * dt;
-
-        this._sprayVelocities[idx + 1] -= 9.8 * dt;
-
-        const lifeRatio = Math.max(0, this._sprayLifetimes[i] / this._sprayMaxLifetimes[i]);
-        const scale = (1.0 - lifeRatio) * 1.8 * Math.sin(lifeRatio * Math.PI) * 0.8 + 0.1;
-
-        this._sprayDummy.position.set(
-          this._sprayPositions[idx],
-          this._sprayPositions[idx + 1],
-          this._sprayPositions[idx + 2]
-        );
-        this._sprayDummy.scale.set(scale, scale, scale);
-        this._sprayDummy.updateMatrix();
-        this.sprayMesh.setMatrixAt(i, this._sprayDummy.matrix);
-        needsUpdate = true;
-      } else if (this._sprayMaxLifetimes[i] > 0) {
-        this._sprayMaxLifetimes[i] = 0;
-        this._sprayDummy.position.set(0, -9999, 0);
-        this._sprayDummy.scale.set(0, 0, 0);
-        this._sprayDummy.updateMatrix();
-        this.sprayMesh.setMatrixAt(i, this._sprayDummy.matrix);
-        needsUpdate = true;
-      }
-    }
-
-    this._sprayActive = needsUpdate;
-    if (this.sprayMesh.visible !== needsUpdate) {
-      this.sprayMesh.visible = needsUpdate;
-    }
-    if (needsUpdate) {
-      this.sprayMesh.instanceMatrix.needsUpdate = true;
+    if (this._boardMountState) {
+      CharacterModel.updateRigBoardMount(this._boardMountState, this.currentState);
     }
   }
 
-  /**
-   * Spawns a single snow spray particle in the pool.
-   * @private
-   */
-  _spawnParticle(x, y, z, vx, vy, vz, lifetime) {
-    for (let i = 0; i < MAX_SPRAY_PARTICLES; i++) {
-      if (this._sprayLifetimes[i] <= 0) {
-        const idx = i * 3;
-        this._sprayPositions[idx] = x;
-        this._sprayPositions[idx + 1] = y;
-        this._sprayPositions[idx + 2] = z;
-        this._sprayVelocities[idx] = vx;
-        this._sprayVelocities[idx + 1] = vy;
-        this._sprayVelocities[idx + 2] = vz;
-        this._sprayLifetimes[i] = lifetime;
-        this._sprayMaxLifetimes[i] = lifetime;
-        break;
-      }
-    }
-  }
-
-  /**
-   * Clears all active spray particles.
-   * @private
-   */
-  _clearSpray() {
-    if (!this.sprayMesh) return;
-    for (let i = 0; i < MAX_SPRAY_PARTICLES; i++) {
-      this._sprayLifetimes[i] = 0;
-      this._sprayDummy.position.set(0, -9999, 0);
-      this._sprayDummy.scale.set(0, 0, 0);
-      this._sprayDummy.updateMatrix();
-      this.sprayMesh.setMatrixAt(i, this._sprayDummy.matrix);
-    }
-    this._sprayActive = false;
-    this.sprayMesh.visible = false;
-    this.sprayMesh.instanceMatrix.needsUpdate = true;
-  }
-
-  /**
-   * Safely disposes rider rig, models, animations, and particle buffers.
-   */
   dispose() {
-    this._clearSpray();
-
     if (this.scene && this.group) {
       this.scene.remove(this.group);
-    }
-    if (this.worldScene && this.sprayMesh) {
-      this.worldScene.remove(this.sprayMesh);
     }
 
     if (this.mixer) {
@@ -798,13 +1165,6 @@ export class CharacterModel {
 
     disposeNode(this.character);
     disposeNode(this.board);
-
-    if (this.sprayMesh) 
-    {
-      if (this.sprayMesh.geometry) this.sprayMesh.geometry.dispose();
-      if (this.sprayMesh.material) this.sprayMesh.material.dispose();
-      this.sprayMesh = null;
-    }
 
     this.character = null;
     this.board = null;

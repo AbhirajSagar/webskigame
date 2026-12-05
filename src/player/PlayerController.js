@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { CharacterModel } from './CharacterModel.js';
 import { LeafParticleSystem } from './LeafParticleSystem.js';
-import { SnowDustSystem } from '../fx/SnowDustSystem.js';
+import { SnowTrailSystem } from '../fx/SnowTrailSystem.js';
+import { AirTrailSystem } from '../fx/AirTrailSystem.js';
 import { requestPointerLockSafe } from '../utils/pointerLock.js';
 
 // Maximum plausible CSS-pixel delta for a single mousemove event; larger jumps are browser cursor-warp glitches.
@@ -61,6 +62,10 @@ export class PlayerController {
     this._frameGroundY = null;
     this._frameGroundNorm = null;
     this._scratchGroundNorm = { x: 0, y: 1, z: 0 };
+    this._scratchLake = { factor: 0, depth: 0, elevation: 0, isFrozenLake: false };
+    this._frameIsOnIce = false;
+    this._frameCarveScore = 0;
+    this._activeCave = null;
 
     // Physical state (ground contact point on snow: x, y, z)
     this.position = new THREE.Vector3(0, 20, 0);
@@ -92,6 +97,7 @@ export class PlayerController {
     this.speed = 0.0;
     this.isPlaying = false; // Waits at summit starting gate until user clicks Play
     this.isPaused = false;
+    this.trailsFrozen = false;
     this._pauseCamOffset = new THREE.Vector3();
     this._jumpBufferTimer = 0.0;
     this._isManualJump = false;
@@ -169,8 +175,23 @@ export class PlayerController {
     const seed = this.terrainManager?.seed ?? this.terrainManager?.treeGenerator?.seed ?? 1337;
     this.leafParticles = new LeafParticleSystem(this.scene, seed);
 
-    // Powder snow-dust VFX (cloud-textured plumes on landings, drifts, and sharp turns)
-    this.snowDust = new SnowDustSystem(this.scene, {
+    // Surface snow trails carved along the ground while sliding
+    this.snowTrail = new SnowTrailSystem(this.scene, {
+      fogColor: this.scene?.fog?.color,
+      fogNear: this.scene?.fog?.near,
+      fogFar: this.scene?.fog?.far,
+    });
+
+    // Aerodynamic vapor trails streamed from the snowboard tail while airborne
+    this.airTrail = new AirTrailSystem(this.scene, {
+      halfWidth: 0.18,
+      leadOffset: 0.0,
+      heightOffset: 0.02,
+      nearFadeStart: 1.0,
+      nearFadeEnd: 2.4,
+      opacity: 0.72,
+      color: '#bae6fd',
+      coreColor: '#ffffff',
       fogColor: this.scene?.fog?.color,
       fogNear: this.scene?.fog?.near,
       fogFar: this.scene?.fog?.far,
@@ -276,6 +297,14 @@ export class PlayerController {
       }
       this._updateCamera(0.016, true);
     }
+  }
+
+  /**
+   * Freezes or unfreezes player snow/air trail simulation & age progression.
+   * @param {boolean} frozen
+   */
+  setTrailsFrozen(frozen) {
+    this.trailsFrozen = Boolean(frozen);
   }
 
   _resetInputState() {
@@ -651,6 +680,7 @@ export class PlayerController {
     this.speed = 0;
     this.steerBank = 0;
     this.currentRoll = 0;
+    this._activeCave = null;
 
     if (resolved === 'fly') {
       // Seamlessly anchor fly position to current camera eye position
@@ -659,6 +689,8 @@ export class PlayerController {
       }
       this.isGrounded = false;
       this.character?.setVisible(false);
+      this.snowTrail?.breakTrail();
+      this.airTrail?.breakTrail();
     } else {
       const groundH = this.terrainManager?.getHeightAt
         ? this.terrainManager.getHeightAt(this.position.x, this.position.z)
@@ -711,6 +743,7 @@ export class PlayerController {
     this.isPlaying = true;
     this.isGrounded = false;
     this.airTime = 0.5;
+    this._activeCave = null;
 
     // Launch forward downhill with gentle starting trajectory into the high-altitude drop
     _scratchForwardXZ.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw)).normalize();
@@ -823,23 +856,32 @@ export class PlayerController {
         _scratchRightXZ
       );
     }
-    if (this.snowDust) {
-      this.snowDust.update(dt);
-    }
 
     this.speed = this.velocity.length();
 
-    // Dynamic Speed FOV: expands smoothly with downhill velocity and altitude
-    if (!Number.isFinite(this.camera.fov)) this.camera.fov = this.baseFov;
-
     const safeSpeed = Number.isFinite(this.speed) ? this.speed : 0;
-    const groundH = (this.isGrounded && this._frameGroundY !== null)
+    const groundH = Number.isFinite(this._frameGroundY)
       ? this._frameGroundY
       : (this.terrainManager?.getHeightAt
         ? this.terrainManager.getHeightAt(this.position.x, this.position.z)
         : this.position.y);
     const altitude = Math.max(0, this.position.y - groundH);
     this.altitude = altitude;
+
+    if (!this.trailsFrozen) {
+      if (this.snowTrail) {
+        this.snowTrail.update(dt, this, this.terrainManager, {
+          isOnIce: this._frameIsOnIce,
+          carveScore: this._frameCarveScore,
+        });
+      }
+      if (this.airTrail) {
+        this.airTrail.update(dt, this, this.terrainManager);
+      }
+    }
+
+    // Dynamic Speed FOV: expands smoothly with downhill velocity and altitude
+    if (!Number.isFinite(this.camera.fov)) this.camera.fov = this.baseFov;
     const speedRatio = Math.min(1.0, safeSpeed / 45.0);
     const speedBonus = speedRatio * 16.0;
     const altRatio = Math.min(1.0, altitude / 35.0);
@@ -926,18 +968,42 @@ export class PlayerController {
 
     this.camera.position.copy(this.position).add(this._smoothedHeadOffset);
 
-    // Enforce strict terrain & near-plane clearance so the camera never clips below rendered snow/rock
+    // Enforce strict terrain, cave floor/ceiling & near-plane clearance so the camera never clips below snow or through cave roofs
     if (this.mode === 'ski' && this.terrainManager?.getSafeHeightAt) {
       const camX = this.camera.position.x;
       const camZ = this.camera.position.z;
-      const groundAtCam = this.terrainManager.getSafeHeightAt(camX, camZ);
-      const lookX = -Math.sin(this.yaw);
-      const lookZ = -Math.cos(this.yaw);
-      const groundAhead = this.terrainManager.getSafeHeightAt(camX + lookX * 0.28, camZ + lookZ * 0.28);
-      const minCamY = Math.max(groundAtCam + 0.52, groundAhead + 0.34);
-      if (this.camera.position.y < minCamY) {
-        this.camera.position.y = minCamY;
-        this._smoothedHeadOffset.y = Math.max(this._smoothedHeadOffset.y, minCamY - this.position.y);
+      let camCave = null;
+      if (this._activeCave && this.terrainManager.queryCaveForPoint) {
+        const sCheck = this.terrainManager.queryCaveForPoint(this._activeCave, camX, camZ);
+        if (sCheck && Math.abs(sCheck.s) <= this._activeCave.halfLen + 1.5) {
+          camCave = sCheck;
+        }
+      }
+      if (!camCave) {
+        camCave = this.terrainManager.queryCaveState?.(camX, this.camera.position.y, camZ);
+      }
+      if (camCave) {
+        const minCamY = camCave.floorY + 0.52;
+        const maxCamY = camCave.roofY - 0.35;
+        if (this.camera.position.y < minCamY) {
+          this.camera.position.y = minCamY;
+          this._smoothedHeadOffset.y = Math.max(this._smoothedHeadOffset.y, minCamY - this.position.y);
+        } else if (maxCamY > minCamY && this.camera.position.y > maxCamY) {
+          this.camera.position.y = maxCamY;
+          this._smoothedHeadOffset.y = Math.min(this._smoothedHeadOffset.y, maxCamY - this.position.y);
+        }
+      } else {
+        const groundAtCam = this.terrainManager.getSafeHeightAt(camX, camZ, this.position.y);
+        const lookX = -Math.sin(this.yaw);
+        const lookZ = -Math.cos(this.yaw);
+        const groundAhead = this.terrainManager.getMeshHeightAt
+          ? this.terrainManager.getMeshHeightAt(camX + lookX * 0.28, camZ + lookZ * 0.28)
+          : this.terrainManager.getSafeHeightAt(camX + lookX * 0.28, camZ + lookZ * 0.28, this.position.y);
+        const minCamY = Math.max(groundAtCam + 0.52, groundAhead + 0.34);
+        if (this.camera.position.y < minCamY) {
+          this.camera.position.y = minCamY;
+          this._smoothedHeadOffset.y = Math.max(this._smoothedHeadOffset.y, minCamY - this.position.y);
+        }
       }
     }
 
@@ -983,12 +1049,40 @@ export class PlayerController {
     const isAccelerating = this.keys.forward;
     const isBraking = false;
 
-    const getGround = (x, z) => this.terrainManager.getSafeHeightAt
-      ? this.terrainManager.getSafeHeightAt(x, z)
-      : this.terrainManager.getHeightAt(x, z);
+    // Update active cave hysteresis lock so rider never snaps to the hill above while inside a cave
+    this._updateActiveCaveState();
 
+    const getGround = (x, z) => {
+      if (this._activeCave && this.terrainManager.queryCaveForPoint) {
+        const cState = this.terrainManager.queryCaveForPoint(this._activeCave, x, z);
+        if (cState && Math.abs(cState.s) <= this._activeCave.halfLen + 2.0) {
+          return cState.floorY;
+        }
+      }
+      return this.terrainManager.getSafeHeightAt
+        ? this.terrainManager.getSafeHeightAt(x, z, this.position.y)
+        : this.terrainManager.getHeightAt(x, z);
+    };
+
+    let normal;
+    if (this._activeCave && this.terrainManager.queryCaveForPoint) {
+      const cState = this.terrainManager.queryCaveForPoint(this._activeCave, this.position.x, this.position.z);
+      if (cState) {
+        this._scratchGroundNorm.x = cState.normal.x;
+        this._scratchGroundNorm.y = cState.normal.y;
+        this._scratchGroundNorm.z = cState.normal.z;
+        normal = this._scratchGroundNorm;
+      }
+    }
+    if (!normal) {
+      normal = this.terrainManager.getNormalAt(
+        this.position.x,
+        this.position.z,
+        this._scratchGroundNorm,
+        this.position.y
+      );
+    }
     const currentGroundHeight = getGround(this.position.x, this.position.z);
-    const normal = this.terrainManager.getNormalAt(this.position.x, this.position.z, this._scratchGroundNorm);
     this._frameGroundY = currentGroundHeight;
     this._frameGroundNorm = normal;
 
@@ -997,6 +1091,8 @@ export class PlayerController {
     const prevZ = this.position.z;
 
     if (this.isGrounded) {
+      this._frameIsOnIce = false;
+      this._frameCarveScore = 0;
       if (this.position.y < currentGroundHeight) {
         this.position.y = currentGroundHeight;
       }
@@ -1027,8 +1123,11 @@ export class PlayerController {
       // 3. Directional Mouse Steering & Carving Grip
       const postPushSpeed = Math.hypot(this.velocity.x, this.velocity.z);
       if (postPushSpeed > 0.05) {
-        const lakeData = this.terrainManager.heightmap?.getLakeData ? this.terrainManager.heightmap.getLakeData(this.position.x, this.position.z) : null;
-        const isOnIce = lakeData && lakeData.isFrozenLake;
+        const lakeData = this.terrainManager.heightmap?.getLakeData
+          ? this.terrainManager.heightmap.getLakeData(this.position.x, this.position.z, this._scratchLake)
+          : null;
+        const isOnIce = Boolean(lakeData && lakeData.isFrozenLake);
+        this._frameIsOnIce = isOnIce;
 
         let frictionRate = isAccelerating ? this.snowFriction * 0.35 : this.snowFriction;
         if (isOnIce) {
@@ -1064,26 +1163,7 @@ export class PlayerController {
         const lateralDot = this.velocity.x * _scratchRightXZ.x + this.velocity.z * _scratchRightXZ.z;
         const carveRatio = THREE.MathUtils.clamp(-lateralDot / Math.max(4.0, newSpeed), -1.0, 1.0);
         this.steerBank = carveRatio * 0.35;
-
-        // Emit cloud-textured powder snow dust when drifting, braking, or making sharp turns
-        if (this.snowDust && !isOnIce && newSpeed > 3.5) {
-          const driftScore = Math.max(0, (Math.abs(lateralDot) - 0.85) / 5.0);
-          const sharpTurnScore = (newSpeed > 4.0) ? Math.max(0, (turnRate - 0.42) / 1.8) : 0;
-          const brakeScore = isBraking ? Math.min(1.0, newSpeed / 14.0) : 0;
-          const dustIntensity = Math.min(1.0, Math.max(driftScore, sharpTurnScore, brakeScore));
-          if (dustIntensity > 0.02) {
-            const spraySign = Math.abs(lateralDot) > 0.3 ? Math.sign(lateralDot) : (yawDelta >= 0 ? 1 : -1);
-            this.snowDust.emitCarveDust(
-              dt,
-              this.position,
-              this.velocity,
-              _scratchForwardXZ,
-              _scratchRightXZ,
-              dustIntensity,
-              spraySign
-            );
-          }
-        }
+        this._frameCarveScore = Math.min(1.0, Math.max(Math.abs(carveRatio), Math.min(1.0, turnRate / 2.0)));
       } else {
         this.steerBank = 0.0;
         // If stopped or nearly stopped and pressing forward or touching on mobile, immediately launch along gaze heading
@@ -1098,15 +1178,28 @@ export class PlayerController {
       const nextZ = this.position.z + this.velocity.z * dt;
       const nextGroundHeight = getGround(nextX, nextZ);
 
-      const requiredSlopeVy = dt > 0.0001 ? (nextGroundHeight - this.position.y) / dt : 0;
+      const heightStep = nextGroundHeight - this.position.y;
+      const slopeDelta = nextGroundHeight - currentGroundHeight;
+      const currentGroundSpeed = Math.hypot(this.velocity.x, this.velocity.z);
+      const rawSlopeVy = dt > 0.0001 ? slopeDelta / dt : 0;
+      const maxPhysicalSlopeVy = Math.min(14.0, Math.max(6.0, currentGroundSpeed * 0.72));
+      const requiredSlopeVy = Math.min(maxPhysicalSlopeVy, rawSlopeVy);
+
+      // Guard against unphysical vertical discontinuities (e.g. grazing a cave lip/cliff cheek)
+      const isSteepWallSpike = !this._activeCave && heightStep > Math.max(2.0, currentGroundSpeed * dt * 1.4 + 0.9);
 
       // 5. Natural Airtime Takeoff (crest launch or ramp launch)
-      const currentGroundSpeed = Math.hypot(this.velocity.x, this.velocity.z);
       const ballisticVy = this.velocity.y - this.gravity * dt;
-      const isDroppingOverCrest = requiredSlopeVy < ballisticVy - 2.5 && currentGroundSpeed > 15.0;
-      const isLaunchingOffRamp = this.velocity.y > 1.0 && requiredSlopeVy < this.velocity.y - 1.5;
+      const isDroppingOverCrest = !isSteepWallSpike && requiredSlopeVy < ballisticVy - 2.5 && currentGroundSpeed > 15.0;
+      const isLaunchingOffRamp = !isSteepWallSpike && !this._activeCave && this.velocity.y > 1.0 && requiredSlopeVy < this.velocity.y - 2.2;
 
-      if (isDroppingOverCrest || isLaunchingOffRamp) {
+      if (isSteepWallSpike) {
+        this.position.x = prevX;
+        this.position.z = prevZ;
+        this.velocity.x *= 0.45;
+        this.velocity.z *= 0.45;
+        this.velocity.y = Math.min(0, this.velocity.y);
+      } else if (isDroppingOverCrest || isLaunchingOffRamp) {
         this.isGrounded = false;
         this.airTime = 0.05;
         this.position.x = nextX;
@@ -1194,6 +1287,7 @@ export class PlayerController {
       const stepHoriz = Math.hypot(this.position.x - prevX, this.position.z - prevZ);
       let landed = false;
       let landY = getGround(this.position.x, this.position.z);
+      this._frameGroundY = landY;
 
       if (stepHoriz > 1.0) {
         const midX = (prevX + this.position.x) * 0.5;
@@ -1215,21 +1309,18 @@ export class PlayerController {
         this.airTime = 0.0;
         this._isManualJump = false;
 
-        const landNormal = this.terrainManager.getNormalAt(this.position.x, this.position.z);
+        const landNormal = this.terrainManager.getNormalAt(this.position.x, this.position.z, this._scratchGroundNorm, this.position.y);
         const normalSpeed = this.velocity.dot(landNormal);
         if (normalSpeed < 0) {
-          const landLake = this.terrainManager.heightmap?.getLakeData
-            ? this.terrainManager.heightmap.getLakeData(this.position.x, this.position.z)
-            : null;
-          if (this.snowDust && !(landLake && landLake.isFrozenLake) && normalSpeed < -1.5) {
-            this.snowDust.spawnLanding(this.position, this.velocity, landNormal, Math.abs(normalSpeed), _scratchForwardXZ);
-          }
           this.velocity.addScaledVector(landNormal, -normalSpeed);
           // Visceral camera landing impact compression (absorbs high drop shock)
           this.trauma = Math.min(0.65, Math.abs(normalSpeed) * 0.022);
         }
       }
     }
+
+    // 5b. Cave & Hillside Cavity Wall / Back / Ceiling Containment
+    this._resolveCaveCollisions();
 
     // 6. Tree Trunk Collisions
     this._resolveTrunkCollisions(prevX, prevZ);
@@ -1240,6 +1331,87 @@ export class PlayerController {
       const factor = this.terminalSpeed / horizSpeed;
       this.velocity.x *= factor;
       this.velocity.z *= factor;
+    }
+  }
+
+  /**
+   * Maintains cave-riding hysteresis lock while inside a cave so side-wall grazing or jumping
+   * never snaps the player onto the mountain ridge overhead.
+   * @private
+   */
+  _updateActiveCaveState() {
+    if (this._activeCave && this.terrainManager?.queryCaveForPoint) {
+      const sCheck = this.terrainManager.queryCaveForPoint(this._activeCave, this.position.x, this.position.z);
+      if (sCheck && Math.abs(sCheck.s) <= this._activeCave.halfLen + 1.5) {
+        return;
+      }
+      this._activeCave = null;
+    }
+
+    const enterCheck = this.terrainManager?.queryCaveState?.(
+      this.position.x,
+      this.position.y,
+      this.position.z
+    );
+    if (
+      enterCheck &&
+      Math.abs(enterCheck.uRel ?? enterCheck.u) < enterCheck.effHalfW - 0.4 &&
+      this.position.y <= enterCheck.roofY - 0.3 &&
+      this.position.y >= enterCheck.floorY - 2.0
+    ) {
+      this._activeCave = enterCheck.cave;
+    }
+  }
+
+  /**
+   * Enforces lateral rock wall and arch ceiling containment along curved pass-through caves.
+   * @private
+   */
+  _resolveCaveCollisions() {
+    this._updateActiveCaveState();
+    const caveState = (this._activeCave && this.terrainManager?.queryCaveForPoint)
+      ? this.terrainManager.queryCaveForPoint(this._activeCave, this.position.x, this.position.z)
+      : this.terrainManager?.queryCaveState?.(this.position.x, this.position.y, this.position.z);
+    if (!caveState) return;
+
+    const { cave, s, uCenter, uRel, effHalfW, floorY, roofY } = caveState;
+    const localU = uRel !== undefined ? uRel : caveState.u;
+    const centerU = uCenter || 0;
+
+    if (Math.abs(s) < cave.halfLen - 0.25) {
+      // 1. Lateral cave rock wall containment relative to curved centerline
+      const maxU = Math.max(0.5, effHalfW - 0.85);
+      if (Math.abs(localU) > maxU) {
+        const signU = localU >= 0 ? 1 : -1;
+        const clampedU = centerU + signU * maxU;
+        this.position.x = cave.cx + cave.dirX * s + cave.rightX * clampedU;
+        this.position.z = cave.cz + cave.dirZ * s + cave.rightZ * clampedU;
+
+        const vOut = (this.velocity.x * cave.rightX + this.velocity.z * cave.rightZ) * signU;
+        if (vOut > 0) {
+          this.velocity.x -= cave.rightX * signU * vOut * 1.1;
+          this.velocity.z -= cave.rightZ * signU * vOut * 1.1;
+          if (vOut > 4.0) {
+            this.trauma = Math.min(0.4, this.trauma + Math.min(0.25, vOut * 0.015));
+          }
+        }
+      }
+    }
+
+    // 2. Ceiling containment if airborne inside a cave
+    const headClearance = 1.65;
+    if (this.position.y + headClearance > roofY) {
+      this.position.y = Math.max(floorY, roofY - headClearance);
+      if (this.velocity.y > 0) {
+        this.velocity.y = 0;
+      }
+    }
+
+    if (this.isGrounded) {
+      if (this.position.y < floorY) {
+        this.position.y = floorY;
+      }
+      this._frameGroundY = floorY;
     }
   }
 
@@ -1458,7 +1630,7 @@ export class PlayerController {
 
     if (anyCollision && this.isGrounded) {
       this.position.y = this.terrainManager.getSafeHeightAt
-        ? this.terrainManager.getSafeHeightAt(this.position.x, this.position.z)
+        ? this.terrainManager.getSafeHeightAt(this.position.x, this.position.z, this.position.y)
         : this.terrainManager.getHeightAt(this.position.x, this.position.z);
       this._frameGroundY = this.position.y;
     }
@@ -1534,9 +1706,13 @@ export class PlayerController {
       this.leafParticles.dispose(this.scene);
       this.leafParticles = null;
     }
-    if (this.snowDust) {
-      this.snowDust.dispose(this.scene);
-      this.snowDust = null;
+    if (this.snowTrail) {
+      this.snowTrail.dispose(this.scene);
+      this.snowTrail = null;
+    }
+    if (this.airTrail) {
+      this.airTrail.dispose(this.scene);
+      this.airTrail = null;
     }
   }
 }

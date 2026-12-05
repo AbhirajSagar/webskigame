@@ -109,6 +109,7 @@ export class TreeGenerator {
   constructor(options = {}) {
     this.seed = options.seed || 1337;
     this.heightmap = options.heightmap;
+    this.caveSystem = options.caveSystem || null;
     this.chunkSize = options.chunkSize || 64;
     this.treeGridStep = options.treeGridStep || 11.0; // Denser conifer spacing across alpine slopes
     this.treeDensity = options.treeDensity !== undefined ? options.treeDensity : 0.68; // Increased forest density multiplier
@@ -729,12 +730,17 @@ export class TreeGenerator {
           if (lake.factor > 0.001) continue;
         }
 
-        // 2. Elevation bounds: trees do not grow on high glacial peaks or submerged valleys
-        const wy = this.heightmap.getHeight(wx, wz);
+        // 2. Elevation bounds: trees do not grow on high glacial peaks, submerged valleys, or cave mouths
+        const wy = this.caveSystem
+          ? this.caveSystem.getTerrainHeight(wx, wz)
+          : this.heightmap.getHeight(wx, wz);
         if (wy > 220.0 || wy < -35.0) continue;
+        if (this.caveSystem && this.caveSystem.isTreeBlocked(wx, wy, wz)) continue;
 
         // 3. Slope normal gating: trees cannot grow on steep rock cliffs
-        const norm = this.heightmap.getNormal(wx, wz);
+        const norm = this.caveSystem
+          ? this.caveSystem.getTerrainNormal(wx, wz)
+          : this.heightmap.getNormal(wx, wz);
         if (norm.y < 0.72) continue; // max ~44 deg slope
 
         // 4. Biome-aware density & Ski Piste clearings

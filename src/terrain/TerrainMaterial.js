@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { MAX_SHADER_CAVES } from './CaveSystem.js';
 
 /**
  * Default Snow Material Config
@@ -135,6 +136,10 @@ export class TerrainMaterialFactory {
       uSheenColor: { value: new THREE.Color(this.snowConfig.sheenColor) },
       uRockTint: { value: new THREE.Color('#ffffff') },
       uRockRoughnessScale: { value: 1.0 },
+      uSunHazeColor: { value: new THREE.Color('#ffe8c4') },
+      uSunHazeIntensity: { value: 0.45 },
+      uValleyMistColor: { value: new THREE.Color('#9fc4f0') },
+      uValleyMistIntensity: { value: 0.28 },
 
       // Emerald Lake Ice Uniforms (Live tweakable via LakeMaterialUI)
       uLakeDeepColor: { value: new THREE.Color(this.lakeConfig.lakeDeepColor) },
@@ -155,6 +160,13 @@ export class TerrainMaterialFactory {
       uLakeNoiseScale: { value: this.lakeConfig.lakeNoiseScale },
       uLakeNoiseThreshold: { value: this.lakeConfig.lakeNoiseThreshold },
       uLakeNormalRipples: { value: this.lakeConfig.lakeNormalRipples },
+
+      // Procedural Cave & Hillside Cavity Cutout Uniforms
+      uCaveCount: { value: 0 },
+      uCavePosDir: { value: Array.from({ length: MAX_SHADER_CAVES }, () => new THREE.Vector4()) },
+      uCaveDims: { value: Array.from({ length: MAX_SHADER_CAVES }, () => new THREE.Vector4()) },
+      uCaveElev: { value: Array.from({ length: MAX_SHADER_CAVES }, () => new THREE.Vector4()) },
+      uCaveShape: { value: Array.from({ length: MAX_SHADER_CAVES }, () => new THREE.Vector4()) },
     };
 
     this.sharedMaterial = new THREE.MeshStandardMaterial({
@@ -193,6 +205,10 @@ export class TerrainMaterialFactory {
       shader.uniforms.uSheenColor = this.uniforms.uSheenColor;
       shader.uniforms.uRockTint = this.uniforms.uRockTint;
       shader.uniforms.uRockRoughnessScale = this.uniforms.uRockRoughnessScale;
+      shader.uniforms.uSunHazeColor = this.uniforms.uSunHazeColor;
+      shader.uniforms.uSunHazeIntensity = this.uniforms.uSunHazeIntensity;
+      shader.uniforms.uValleyMistColor = this.uniforms.uValleyMistColor;
+      shader.uniforms.uValleyMistIntensity = this.uniforms.uValleyMistIntensity;
 
       shader.uniforms.uLakeDeepColor = this.uniforms.uLakeDeepColor;
       shader.uniforms.uLakeMidColor = this.uniforms.uLakeMidColor;
@@ -213,10 +229,20 @@ export class TerrainMaterialFactory {
       shader.uniforms.uLakeNoiseThreshold = this.uniforms.uLakeNoiseThreshold;
       shader.uniforms.uLakeNormalRipples = this.uniforms.uLakeNormalRipples;
 
-      // Pass world position, normal, and lake attributes from vertex shader
+      shader.uniforms.uCaveCount = this.uniforms.uCaveCount;
+      shader.uniforms.uCavePosDir = this.uniforms.uCavePosDir;
+      shader.uniforms.uCaveDims = this.uniforms.uCaveDims;
+      shader.uniforms.uCaveElev = this.uniforms.uCaveElev;
+      shader.uniforms.uCaveShape = this.uniforms.uCaveShape;
+
+      // Pass world position, normal, lake, and cave attributes from vertex shader
       shader.vertexShader = `
         attribute vec2 aLakeData;
+        attribute float aCaveFloor;
+        attribute float aCaveAO;
         varying vec2 vLakeData;
+        varying float vCaveFloor;
+        varying float vCaveAO;
         varying vec3 vCustomWorldPos;
         varying vec3 vCustomWorldNorm;
         ${shader.vertexShader}
@@ -229,6 +255,8 @@ export class TerrainMaterialFactory {
         vCustomWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
         vCustomWorldNorm = normalize((modelMatrix * vec4(normal, 0.0)).xyz);
         vLakeData = aLakeData;
+        vCaveFloor = aCaveFloor;
+        vCaveAO = aCaveAO;
         `
       );
 
@@ -260,6 +288,10 @@ export class TerrainMaterialFactory {
         uniform vec3 uSheenColor;
         uniform vec3 uRockTint;
         uniform float uRockRoughnessScale;
+        uniform vec3 uSunHazeColor;
+        uniform float uSunHazeIntensity;
+        uniform vec3 uValleyMistColor;
+        uniform float uValleyMistIntensity;
 
         // Emerald Lake Ice Uniforms (Live tweakable via LakeMaterialUI)
         uniform vec3 uLakeDeepColor;
@@ -281,9 +313,91 @@ export class TerrainMaterialFactory {
         uniform float uLakeNoiseThreshold;
         uniform float uLakeNormalRipples;
 
+        uniform int uCaveCount;
+        uniform vec4 uCavePosDir[${MAX_SHADER_CAVES}];
+        uniform vec4 uCaveDims[${MAX_SHADER_CAVES}];
+        uniform vec4 uCaveElev[${MAX_SHADER_CAVES}];
+        uniform vec4 uCaveShape[${MAX_SHADER_CAVES}];
+
         varying vec2 vLakeData;
+        varying float vCaveFloor;
+        varying float vCaveAO;
         varying vec3 vCustomWorldPos;
         varying vec3 vCustomWorldNorm;
+
+        // Evaluates curved organic winding pass-through hill caves:
+        // discards exterior terrain pixels inside cave openings and discards chunk skirts inside caves.
+        void evalCaveCutoutAndLip(vec3 worldPos, bool isSkirt, out float outRockLip) {
+          outRockLip = 0.0;
+          for (int i = 0; i < ${MAX_SHADER_CAVES}; i++) {
+            if (i >= uCaveCount) break;
+            vec4 dims = uCaveDims[i];
+            if (dims.x < 0.5) continue;
+
+            vec4 posDir = uCavePosDir[i];
+            vec4 elev = uCaveElev[i];
+            vec4 shape = uCaveShape[i];
+            vec2 rel = worldPos.xz - posDir.xy;
+            float maxR = dims.x + dims.y + abs(elev.z) + abs(shape.y) + shape.z + 14.0;
+            if (dot(rel, rel) > maxR * maxR) continue;
+
+            vec2 dir = posDir.zw;
+            vec2 right = vec2(-dir.y, dir.x);
+            float s = dot(rel, dir);
+            float u = dot(rel, right);
+
+            float halfLen = dims.x;
+            float sMargin = 2.5;
+            if (s < -halfLen - sMargin || s > halfLen + sMargin) continue;
+
+            float tNorm = clamp(s / max(1.0, halfLen), -1.0, 1.0);
+            float envBase = max(0.0, 1.0 - tNorm * tNorm);
+            float env = envBase * sqrt(envBase);
+            float b1 = elev.z * sin(s * shape.x + dims.w);
+            float b2 = shape.y * sin(s * (shape.x * 2.15) + dims.w * 1.9);
+            float uCenter = (b1 + b2) * env;
+            float uLocal = u - uCenter;
+
+            float chamberBulge = shape.z * envBase * envBase;
+            float effHalfW = max(2.4, dims.y + chamberBulge + sin(s * 0.17 + dims.w) * 1.25 + cos(s * 0.43 - dims.w * 0.7) * 0.60);
+
+            if (abs(s) > halfLen + 1.8) continue;
+
+            float normU = clamp(uLocal / effHalfW, -1.0, 1.0);
+            float archPower = shape.w + 0.10 * sin(s * 0.11 + dims.w * 1.7);
+            float baseArch = pow(max(0.0, 1.0 - normU * normU), archPower);
+            float tiltFactor = 1.0 + normU * elev.w;
+            float strataIrreg = sin(s * 0.24 - uLocal * 0.31 + dims.w * 1.3) * 0.90
+              + cos(s * 0.57 + uLocal * 0.48) * 0.46
+              + sin(uLocal * 0.95 + s * 0.16) * 0.26;
+            float localH = max(2.2, dims.z * tiltFactor + strataIrreg);
+
+            float tLen = clamp((s + halfLen) / (2.0 * halfLen), 0.0, 1.0);
+            float floorY = mix(elev.x, elev.y, tLen);
+            float roofY = floorY + localH * baseArch;
+
+            float cutHalfW = isSkirt ? (effHalfW + 0.25) : effHalfW;
+            float floorCutMin = isSkirt ? (floorY - 0.15) : (floorY + 0.01);
+            float roofCutMax = isSkirt ? (roofY + 0.35) : roofY;
+            bool inCutSpan = !isSkirt || (abs(s) <= halfLen + 0.4);
+            if (inCutSpan && abs(uLocal) < cutHalfW && worldPos.y >= floorCutMin && worldPos.y < roofCutMax) {
+              discard;
+            }
+
+            // Natural wind-scoured rock outcrop around cave mouths (modulated by snow normal map noise)
+            float dU = max(0.0, abs(uLocal) - effHalfW);
+            float dY = max(0.0, worldPos.y - roofY);
+            float rimDist = length(vec2(dU, dY));
+            if (rimDist < 6.0 && worldPos.y > floorY + 0.05) {
+              float rockPatch = texture2D(uSnowNormalMap, worldPos.xz * 0.075 + vec2(dims.w * 0.13, dims.w * 0.07)).r;
+              float rockDetail = texture2D(uSnowNormalMap, worldPos.xz * 0.22).g;
+              float cragReach = 1.6 + (rockPatch * 0.65 + rockDetail * 0.35) * 4.2;
+              float mouthMask = smoothstep(floorY + 0.05, floorY + 1.15, worldPos.y);
+              float rockExposure = (1.0 - smoothstep(cragReach * 0.38, cragReach, rimDist)) * mouthMask;
+              outRockLip = max(outRockLip, rockExposure);
+            }
+          }
+        }
 
         // Fragment-scope shared variables across chunks
         float g_snowFactor;
@@ -330,7 +444,7 @@ export class TerrainMaterialFactory {
           float ao1 = texture2D(uRockAOMap, uv1).r;
           vec3 n1 = texture2D(uRockNormalMap, uv1).xyz * 2.0 - 1.0;
 
-          if (distToCam > 125.0) {
+          if (distToCam > 95.0) {
             outColor = c1;
             outRough = r1;
             outAO = ao1;
@@ -343,7 +457,8 @@ export class TerrainMaterialFactory {
 
           vec3 c2 = texture2D(uRockColorMap, uv2).rgb;
           float blendMask = clamp(0.5 + 0.5 * sin(coord.x * 0.042 + coord.y * 0.035), 0.0, 1.0);
-          float w2 = (0.35 + 0.30 * blendMask) * (1.0 - smoothstep(95.0, 125.0, distToCam));
+          float distFade = 1.0 - smoothstep(65.0, 95.0, distToCam);
+          float w2 = (0.35 + 0.30 * blendMask) * distFade;
           outColor = mix(c1, c2, w2);
 
           float r2 = texture2D(uRockRoughnessMap, uv2).r;
@@ -354,7 +469,7 @@ export class TerrainMaterialFactory {
 
           vec3 n2 = texture2D(uRockNormalMap, uv2).xyz * 2.0 - 1.0;
           n2.xy = rotateUV(n2.xy, -0.6458);
-          outNormal = normalize(vec3(n1.xy + n2.xy * (0.60 * (1.0 - smoothstep(95.0, 125.0, distToCam))), n1.z));
+          outNormal = normalize(vec3(n1.xy + n2.xy * (0.60 * distFade), n1.z));
         }
 
         ${shader.fragmentShader}
@@ -366,8 +481,14 @@ export class TerrainMaterialFactory {
         `
         #include <color_fragment>
 
-        float lakeFactor = vLakeData.x;
-        float lakeDepth = vLakeData.y;
+        float caveMode = vCaveFloor;
+        float rockLipMask = 0.0;
+        if (caveMode < 0.02) {
+          evalCaveCutoutAndLip(vCustomWorldPos, caveMode < -0.0005, rockLipMask);
+        }
+
+        float lakeFactor = caveMode >= 0.02 ? 0.0 : vLakeData.x;
+        float lakeDepth = caveMode >= 0.02 ? 0.0 : vLakeData.y;
         g_lakeFactor = lakeFactor;
         g_lakeDepth = lakeDepth;
         float distToCam = length(uCameraPosition - vCustomWorldPos);
@@ -388,7 +509,7 @@ export class TerrainMaterialFactory {
         if (lakeFactor < 0.42) {
           vec2 flowUV1 = vCustomWorldPos.xz * 0.022;
           float flow1 = texture2D(uSnowNormalMap, flowUV1).r;
-          float flow2 = (distToCam < 160.0)
+          float flow2 = (distToCam < 80.0)
             ? texture2D(uSnowNormalMap, vCustomWorldPos.xz * 0.055 + vec2(17.3, 31.9)).g
             : flow1;
 
@@ -401,7 +522,19 @@ export class TerrainMaterialFactory {
           // Alpine mountain peak wind scouring
           float peakScour = smoothstep(uPeakScourStart, uPeakScourEnd, vCustomWorldPos.y) * uPeakScourIntensity;
 
-          snowFactor = clamp(slopeSnow - peakScour, 0.0, 1.0);
+          float baseSlopeSnow = clamp(slopeSnow - peakScour, 0.0, 1.0);
+          if (caveMode >= 0.02) {
+            if (caveMode <= 1.0) {
+              // Smooth transition from exterior slope snow/rock into cave snow floor
+              float floorBlend = smoothstep(0.05, 1.0, caveMode);
+              snowFactor = mix(baseSlopeSnow, 1.0, floorBlend);
+            } else {
+              // 1.0 -> 2.0 transitions smoothly from snow into triplanar PBR rock
+              snowFactor = 1.0 - clamp(caveMode - 1.0, 0.0, 1.0);
+            }
+          } else {
+            snowFactor = clamp(baseSlopeSnow - rockLipMask * 1.15, 0.0, 1.0);
+          }
           g_snowFactor = snowFactor;
 
           // =========================================================================
@@ -413,8 +546,9 @@ export class TerrainMaterialFactory {
 
           if (snowFactor > 0.01) {
             vec3 wn = worldSnowN;
-            vec3 t = normalize(cross(wn, vec3(0.0, 0.0, 1.0)));
-            if (length(t) < 0.1) t = normalize(cross(wn, vec3(1.0, 0.0, 0.0)));
+            vec3 t = cross(wn, vec3(0.0, 0.0, 1.0));
+            if (dot(t, t) < 0.01) t = cross(wn, vec3(1.0, 0.0, 0.0));
+            t = normalize(t);
             vec3 b = cross(wn, t);
             mat3 tbn = mat3(t, b, wn);
 
@@ -426,27 +560,27 @@ export class TerrainMaterialFactory {
             );
             vec3 sMap1 = texture2D(uSnowNormalMap, sastrugiCoord).xyz * 2.0 - 1.0;
 
-            // Layer 2: Meso wind ripples & tracks (~4m-6m, distance-gated past 220m)
+            // Layer 2: Meso wind ripples & tracks (~4m-6m, distance-gated past 160m)
             vec2 rippleXY = vec2(0.0);
-            float rippleWeight = 1.0 - smoothstep(160.0, 220.0, distToCam);
+            float rippleWeight = 1.0 - smoothstep(115.0, 160.0, distToCam);
             if (rippleWeight > 0.001) {
               vec2 rippleCoord = rotateUV(vCustomWorldPos.xz * 0.22, 1.18) + vec2(19.2, 43.7);
               vec3 sMap2 = texture2D(uSnowNormalMap, rippleCoord).xyz * 2.0 - 1.0;
               rippleXY = rotateUV(sMap2.xy, -1.18) * (0.35 * rippleWeight);
             }
 
-            // Layer 3: Micro powder granules (~0.9m-1.2m, distance-gated past 140m where sub-pixel)
+            // Layer 3: Micro powder granules (~0.9m-1.2m, distance-gated past 82m where sub-pixel)
             vec2 microXY = vec2(0.0);
-            float microWeight = 1.0 - smoothstep(95.0, 140.0, distToCam);
+            float microWeight = 1.0 - smoothstep(50.0, 82.0, distToCam);
             if (microWeight > 0.001) {
               vec2 microCoord = rotateUV(vCustomWorldPos.xz * 0.95, 2.35) + vec2(47.1, 13.8);
               vec3 sMap3 = texture2D(uSnowNormalMap, microCoord).xyz * 2.0 - 1.0;
               microXY = rotateUV(sMap3.xy, -2.35) * (0.32 * microWeight);
             }
 
-            // Layer 4: Ultra-fine crystalline crust (under player's boots, skipped beyond 38m)
+            // Layer 4: Ultra-fine crystalline crust (under player's boots, skipped beyond 22m)
             vec2 fineXY = vec2(0.0);
-            float nearWeight = clamp(1.0 - distToCam / 38.0, 0.0, 1.0);
+            float nearWeight = clamp(1.0 - distToCam / 22.0, 0.0, 1.0);
             if (nearWeight > 0.001) {
               vec2 fineCoord = rotateUV(vCustomWorldPos.xz * 2.8, 0.45) + vec2(83.5, 31.2);
               vec3 sMap4 = texture2D(uSnowNormalMap, fineCoord).xyz * 2.0 - 1.0;
@@ -581,22 +715,32 @@ export class TerrainMaterialFactory {
         vec3 viewSnowN = normalize((viewMatrix * vec4(g_worldSnowN, 0.0)).xyz);
 
         if (g_snowFactor < 0.98) {
-          vec3 tPlaneX = vec3(0.0, 0.0, 1.0);
-          vec3 bPlaneX = vec3(0.0, 1.0, 0.0);
-          vec3 nPlaneX = vec3(sign(vCustomWorldNorm.x), 0.0, 0.0);
-          vec3 worldNormX = normalize(g_nX.x * tPlaneX + g_nX.y * bPlaneX + g_nX.z * nPlaneX);
-
-          vec3 tPlaneY = vec3(1.0, 0.0, 0.0);
-          vec3 bPlaneY = vec3(0.0, 0.0, 1.0);
-          vec3 nPlaneY = vec3(0.0, sign(vCustomWorldNorm.y), 0.0);
-          vec3 worldNormY = normalize(g_nY.x * tPlaneY + g_nY.y * bPlaneY + g_nY.z * nPlaneY);
-
-          vec3 tPlaneZ = vec3(1.0, 0.0, 0.0);
-          vec3 bPlaneZ = vec3(0.0, 1.0, 0.0);
-          vec3 nPlaneZ = vec3(0.0, 0.0, sign(vCustomWorldNorm.z));
-          vec3 worldNormZ = normalize(g_nZ.x * tPlaneZ + g_nZ.y * bPlaneZ + g_nZ.z * nPlaneZ);
-
-          vec3 worldRockN = normalize(worldNormX * g_blending.x + worldNormY * g_blending.y + worldNormZ * g_blending.z);
+          vec3 worldRockN = vec3(0.0);
+          if (g_blending.x > 0.03) {
+            vec3 worldNormX = normalize(vec3(
+              g_nX.z * (vCustomWorldNorm.x >= 0.0 ? 1.0 : -1.0),
+              g_nX.y,
+              g_nX.x
+            ));
+            worldRockN += worldNormX * g_blending.x;
+          }
+          if (g_blending.y > 0.03) {
+            vec3 worldNormY = normalize(vec3(
+              g_nY.x,
+              g_nY.z * (vCustomWorldNorm.y >= 0.0 ? 1.0 : -1.0),
+              g_nY.y
+            ));
+            worldRockN += worldNormY * g_blending.y;
+          }
+          if (g_blending.z > 0.03) {
+            vec3 worldNormZ = normalize(vec3(
+              g_nZ.x,
+              g_nZ.y,
+              g_nZ.z * (vCustomWorldNorm.z >= 0.0 ? 1.0 : -1.0)
+            ));
+            worldRockN += worldNormZ * g_blending.z;
+          }
+          worldRockN = normalize(worldRockN);
           vec3 viewRockN = normalize((viewMatrix * vec4(worldRockN, 0.0)).xyz);
 
           normal = normalize(mix(viewRockN, viewSnowN, g_snowFactor));
@@ -617,7 +761,22 @@ export class TerrainMaterialFactory {
         `
       );
 
-      // 5. Dynamic illumination: Ice Crystal Glints, Emerald Glancing Sheen & Sun Glare
+      // 5. Interior cave & cavity ambient occlusion shading (shelters direct sun & skybox IBL)
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <aomap_fragment>',
+        `
+        #include <aomap_fragment>
+        if (vCaveFloor >= 0.02 && vCaveAO < 0.995) {
+          float cAO = clamp(vCaveAO, 0.10, 1.0);
+          reflectedLight.directDiffuse *= smoothstep(0.05, 0.85, cAO);
+          reflectedLight.directSpecular *= smoothstep(0.15, 0.90, cAO);
+          reflectedLight.indirectDiffuse *= cAO;
+          reflectedLight.indirectSpecular *= cAO * cAO;
+        }
+        `
+      );
+
+      // 6. Dynamic illumination: Ice Crystal Glints, Emerald Glancing Sheen & Sun Glare
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <opaque_fragment>',
         `
@@ -635,7 +794,8 @@ export class TerrainMaterialFactory {
           float fresnel = om2 * om2;
           vec3 sheenGlow = uSheenColor * fresnel * (uSheenIntensity * (sunLit * 0.7 + 0.3));
 
-          outgoingLight += (sssGlow + sheenGlow) * g_snowFactor;
+          float caveLightAtten = vCaveFloor >= 0.02 ? clamp(vCaveAO, 0.08, 1.0) : 1.0;
+          outgoingLight += (sssGlow + sheenGlow) * g_snowFactor * caveLightAtten;
         }
 
         // Frozen Emerald Lake: Sharp Sun Glint, Luminous Fresnel Sheen & Subsurface Green Glow
@@ -666,7 +826,49 @@ export class TerrainMaterialFactory {
         #include <opaque_fragment>
         `
       );
+
+      this._injectAerialFogFragment(shader, true);
     };
+  }
+
+  /**
+   * Augments Three.js fog_fragment with sun-aligned Mie forward scattering and
+   * camera-relative valley mist (single-pass, zero extra draw calls or render targets).
+   * @param {Object} shader
+   * @param {boolean} hasCaveFloor
+   */
+  _injectAerialFogFragment(shader, hasCaveFloor = true) {
+    const caveAttenExpr = hasCaveFloor ? '(1.0 - smoothstep(0.02, 0.35, vCaveFloor))' : '1.0';
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <fog_fragment>',
+      `
+      #ifdef USE_FOG
+        #ifdef FOG_EXP2
+          float fogFactor = 1.0 - exp( - fogDensity * fogDensity * vFogDepth * vFogDepth );
+        #else
+          float fogFactor = smoothstep( fogNear, fogFar, vFogDepth );
+        #endif
+
+        vec3 aerialDelta = vCustomWorldPos - uCameraPosition;
+        vec3 aerialRay = aerialDelta * inversesqrt(max(1e-6, dot(aerialDelta, aerialDelta)));
+        float sunAlign = max(0.0, dot(aerialRay, normalize(uSunDirection)));
+        float s3 = sunAlign * sunAlign * sunAlign;
+        float s9 = s3 * s3 * s3;
+        float sunScatter = clamp((0.55 * s3 + 0.45 * s9) * uSunHazeIntensity, 0.0, 0.72);
+
+        float valleyDrop = clamp((uCameraPosition.y - vCustomWorldPos.y - 6.0) / 90.0, 0.0, 1.0);
+        float mistDist = smoothstep(26.0, 185.0, vFogDepth);
+        float valleyMist = valleyDrop * mistDist * uValleyMistIntensity * ${caveAttenExpr} * (1.0 - fogFactor * 0.5);
+
+        vec3 valleyCol = mix(fogColor, linearToOutputTexel(vec4(uValleyMistColor, 1.0)).rgb, 0.55);
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, valleyCol, valleyMist);
+
+        vec3 sunHazeCol = linearToOutputTexel(vec4(uSunHazeColor, 1.0)).rgb;
+        vec3 aerialFogColor = mix(fogColor, sunHazeCol, sunScatter * 0.52);
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, aerialFogColor, fogFactor);
+      #endif
+      `
+    );
   }
 
   /**
@@ -833,6 +1035,38 @@ export class TerrainMaterialFactory {
   }
 
   /**
+   * Updates active cave & cavity cutout descriptors in the GPU shader (zero allocations).
+   * @param {Array<Object>} caves
+   */
+  setCaves(caves = []) {
+    const count = Math.min(MAX_SHADER_CAVES, caves ? caves.length : 0);
+    this.uniforms.uCaveCount.value = count;
+    const posDirs = this.uniforms.uCavePosDir.value;
+    const dims = this.uniforms.uCaveDims.value;
+    const elevs = this.uniforms.uCaveElev.value;
+    const shapes = this.uniforms.uCaveShape.value;
+
+    for (let i = 0; i < MAX_SHADER_CAVES; i++) {
+      if (i < count) {
+        const c = caves[i];
+        posDirs[i].set(c.cx, c.cz, c.dirX, c.dirZ);
+        dims[i].set(c.halfLen, c.halfWidth, c.tunnelHeight, c.caveSeed);
+        elevs[i].set(c.hIn, c.hOut, c.bendAmp || 0, c.roofTilt || 0);
+        shapes[i].set(
+          c.bendFreq1 || 0.085,
+          c.bendAmp2 || 0,
+          c.chamberAmp || 0,
+          c.archBasePower || 0.50
+        );
+      } else {
+        dims[i].set(0, 0, 0, 0);
+        elevs[i].set(0, 0, 0, 0);
+        shapes[i].set(0, 0, 0, 0);
+      }
+    }
+  }
+
+  /**
    * Per-frame dynamic uniform updates
    * @param {number} time - Elapsed time in seconds
    * @param {THREE.Vector3} cameraPosition - Current camera position
@@ -859,9 +1093,28 @@ export class TerrainMaterialFactory {
   }
 
   /**
+   * Update atmospheric aerial perspective haze & valley mist parameters in real time.
+   * @param {Object} cfg
+   */
+  setAtmosphereFogConfig(cfg = {}) {
+    if (cfg.sunHazeColor) {
+      this.uniforms.uSunHazeColor.value.set(cfg.sunHazeColor);
+    }
+    if (cfg.sunHazeIntensity !== undefined) {
+      this.uniforms.uSunHazeIntensity.value = Math.max(0.0, Number(cfg.sunHazeIntensity));
+    }
+    if (cfg.valleyMistColor) {
+      this.uniforms.uValleyMistColor.value.set(cfg.valleyMistColor);
+    }
+    if (cfg.valleyMistIntensity !== undefined) {
+      this.uniforms.uValleyMistIntensity.value = Math.max(0.0, Number(cfg.valleyMistIntensity));
+    }
+  }
+
+  /**
    * Ultra-lightweight material for distant terrain chunks (> 125m).
-   * Bypasses heavy triplanar sampling, domain warping, and snow normal layers.
-   * Delivers a 10x fragment shader speedup with zero texture fetches.
+   * Bypasses heavy triplanar sampling, domain warping, and snow normal layers,
+   * while sharing the exact same aerial fog shader so chunk boundaries are seamless.
    */
   getDistantMaterial() {
     if (!this.sharedDistantMaterial) {
@@ -873,6 +1126,38 @@ export class TerrainMaterialFactory {
         flatShading: false,
         side: THREE.FrontSide,
       });
+      this.sharedDistantMaterial.onBeforeCompile = (shader) => {
+        shader.uniforms.uCameraPosition = this.uniforms.uCameraPosition;
+        shader.uniforms.uSunDirection = this.uniforms.uSunDirection;
+        shader.uniforms.uSunHazeColor = this.uniforms.uSunHazeColor;
+        shader.uniforms.uSunHazeIntensity = this.uniforms.uSunHazeIntensity;
+        shader.uniforms.uValleyMistColor = this.uniforms.uValleyMistColor;
+        shader.uniforms.uValleyMistIntensity = this.uniforms.uValleyMistIntensity;
+
+        shader.vertexShader = `
+          varying vec3 vCustomWorldPos;
+          ${shader.vertexShader}
+        `.replace(
+          '#include <worldpos_vertex>',
+          `
+          #include <worldpos_vertex>
+          vCustomWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          `
+        );
+
+        shader.fragmentShader = `
+          uniform vec3 uCameraPosition;
+          uniform vec3 uSunDirection;
+          uniform vec3 uSunHazeColor;
+          uniform float uSunHazeIntensity;
+          uniform vec3 uValleyMistColor;
+          uniform float uValleyMistIntensity;
+          varying vec3 vCustomWorldPos;
+          ${shader.fragmentShader}
+        `;
+
+        this._injectAerialFogFragment(shader, false);
+      };
     }
     return this.sharedDistantMaterial;
   }

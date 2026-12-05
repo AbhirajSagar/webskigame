@@ -9,9 +9,9 @@ import {
 import { DEFAULT_SNOW_CONFIG, DEFAULT_LAKE_CONFIG } from '../terrain/TerrainMaterial.js';
 
 const SKYBOX_OPTIONS = [
-  { label: 'Alpine Noon (.hdr)', value: '/skybox.hdr' },
-  { label: 'Pastel Sunset (.jpg)', value: '/skybox_pastel_sunset.jpg' },
-  { label: 'Twilight Sunset (.jpg)', value: '/skybox_sunset.jpg' },
+  { label: 'Bright Day (.png)', value: '/skybox_serene_azure.png' },
+  { label: 'Sunlit Dawn (.jpg)', value: '/skybox_golden_morning.jpg' },
+  { label: 'Twilight Dusk (.jpg)', value: '/skybox_twilight_dusk.jpg' },
 ];
 
 function getNested(obj, path) {
@@ -47,10 +47,12 @@ export class AtmosphereEditorUI {
    * @param {Object} deps
    * @param {import('../environment/LightingManager.js').LightingManager} deps.lightingManager
    * @param {import('../player/PlayerController.js').PlayerController} [deps.player]
+   * @param {import('../player/RacerManager.js').RacerManager} [deps.racerManager]
    */
-  constructor({ lightingManager, player = null, captureThumbnail = null, onPresetsChange = null }) {
+  constructor({ lightingManager, player = null, racerManager = null, captureThumbnail = null, onPresetsChange = null }) {
     this.lightingManager = lightingManager;
     this.player = player;
+    this.racerManager = racerManager;
     this.captureThumbnail = captureThumbnail;
     this.onPresetsChange = onPresetsChange;
     this.isOpen = false;
@@ -461,6 +463,51 @@ export class AtmosphereEditorUI {
       this._rangeControl('Wind X', 'snowfall.windX', -20.0, 20.0, 0.5, 1.8),
       this._rangeControl('Wind Z', 'snowfall.windZ', -20.0, 20.0, 0.5, 0.9),
       this._colorControl('Color', 'snowfall.color')
+    );
+
+    // Tab 5: Trails (Snow & Air)
+    const trailsPane = this._createTab('trails', 'Trails', false);
+    this._createGroup(trailsPane, 'Snow Trail — Size & Placement').append(
+      this._toggleControl('Enabled', 'trail.enabled'),
+      this._rangeControl('Width (m)', 'trail.width', 0.10, 0.70, 0.01, 0.30),
+      this._rangeControl('Carve Widening', 'trail.carveWidthBoost', 0.0, 0.40, 0.01, 0.14),
+      this._rangeControl('Height Offset', 'trail.heightOffset', 0.010, 0.080, 0.002, 0.032),
+      this._rangeControl('Tail Offset', 'trail.leadOffset', -2.0, 0.0, 0.05, -0.95),
+      this._rangeControl('Snow Cutoff', 'trail.slopeCutoff', 0.0, 0.75, 0.02, 0.28)
+    );
+    this._createGroup(trailsPane, 'Snow Trail — Look & Depth').append(
+      this._rangeControl('Opacity', 'trail.opacity', 0.05, 1.0, 0.02, 0.90),
+      this._rangeControl('Carve Depth', 'trail.depthScale', 0.0, 2.5, 0.05, 1.0),
+      this._rangeControl('Shadow AO', 'trail.aoIntensity', 0.0, 1.2, 0.02, 0.72),
+      this._colorControl('Sunlit Tint', 'trail.sunlitTint'),
+      this._colorControl('Shadow Tint', 'trail.shadowTint'),
+      this._rangeControl('Snow Tint Blend', 'trail.presetBlend', 0.0, 1.0, 0.02, 0.38)
+    );
+    this._createGroup(trailsPane, 'Snow Trail — Fade Duration').append(
+      this._rangeControl('Fade Start (s)', 'trail.fadeStart', 1.0, 30.0, 0.5, 10.0),
+      this._rangeControl('Fade End (s)', 'trail.fadeEnd', 2.0, 45.0, 0.5, 15.0)
+    );
+
+    this._createGroup(trailsPane, 'Air Trail — Size & Activation').append(
+      this._toggleControl('Enabled', 'airTrail.enabled'),
+      this._rangeControl('Width (m)', 'airTrail.width', 0.04, 0.60, 0.01, 0.18),
+      this._rangeControl('Spread Growth', 'airTrail.spreadScale', 0.40, 3.00, 0.05, 1.45),
+      this._rangeControl('Height Offset', 'airTrail.heightOffset', -0.30, 0.60, 0.01, 0.02),
+      this._rangeControl('Tail Offset', 'airTrail.leadOffset', -1.5, 1.0, 0.05, 0.0),
+      this._rangeControl('Min Speed (m/s)', 'airTrail.minSpeed', 0.0, 20.0, 0.5, 3.0),
+      this._rangeControl('Min Air Time (s)', 'airTrail.minAirTime', 0.0, 0.50, 0.01, 0.03),
+      this._rangeControl('Min Height (m)', 'airTrail.minAltitude', 0.0, 20.0, 0.5, 2.5),
+      this._rangeControl('Height Fade (m)', 'airTrail.altFadeRange', 0.0, 15.0, 0.5, 3.0)
+    );
+    this._createGroup(trailsPane, 'Air Trail — Look & Colors').append(
+      this._rangeControl('Opacity', 'airTrail.opacity', 0.05, 1.0, 0.02, 0.72),
+      this._toggleControl('Companion Tints', 'airTrail.useCompanionColors'),
+      this._colorControl('Edge Tint', 'airTrail.color'),
+      this._colorControl('Core Color', 'airTrail.coreColor')
+    );
+    this._createGroup(trailsPane, 'Air Trail — Fade Duration').append(
+      this._rangeControl('Fade Start (s)', 'airTrail.fadeStart', 0.02, 3.0, 0.02, 0.20),
+      this._rangeControl('Fade End (s)', 'airTrail.fadeEnd', 0.20, 6.0, 0.05, 1.45)
     );
   }
 
@@ -894,6 +941,8 @@ export class AtmosphereEditorUI {
     this.toggleBtn.classList.toggle('is-open', this.isOpen);
 
     if (this.isOpen) {
+      this.racerManager?.setFrozen?.(true);
+      this.player?.setTrailsFrozen?.(true);
       if (this.player) {
         this._prevMode = this.player.mode || 'ski';
         this.player.suppressPointerLock = true;
@@ -911,9 +960,13 @@ export class AtmosphereEditorUI {
           document.exitPointerLock?.();
         }
       } catch {}
-    } else if (this.player) {
-      this.player.suppressPointerLock = false;
-      this.player.setMode(this._prevMode || 'ski');
+    } else {
+      this.racerManager?.setFrozen?.(false);
+      this.player?.setTrailsFrozen?.(false);
+      if (this.player) {
+        this.player.suppressPointerLock = false;
+        this.player.setMode(this._prevMode || 'ski');
+      }
     }
   }
 

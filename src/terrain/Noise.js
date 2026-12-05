@@ -176,6 +176,9 @@ export class TerrainHeightmap {
     this.simplexPark = new SimplexNoise(seed + 707);
     this.simplexCanyon = new SimplexNoise(seed + 808);
     this._lakeCellCache = new Map();
+    this._lastLake3x3Cx = NaN;
+    this._lastLake3x3Cz = NaN;
+    this._lastLake3x3List = [];
     this._scratchBiome = { raw: 0, wCirque: 0, wPark: 0, wBowls: 1, primary: 'bowls' };
     this._scratchLake = { factor: 0, depth: 0, elevation: 0, isFrozenLake: false };
     this._scratchNormal = { x: 0, y: 1, z: 0 };
@@ -189,12 +192,18 @@ export class TerrainHeightmap {
     if (!newOptions) return;
     Object.assign(this.options, newOptions);
     this._lakeCellCache.clear();
+    this._lastLake3x3Cx = NaN;
+    this._lastLake3x3Cz = NaN;
+    this._lastLake3x3List.length = 0;
   }
 
   setProperty(key, value) {
     if (key in this.options) {
       this.options[key] = value;
       this._lakeCellCache.clear();
+      this._lastLake3x3Cx = NaN;
+      this._lastLake3x3Cz = NaN;
+      this._lastLake3x3List.length = 0;
     }
   }
 
@@ -475,6 +484,23 @@ export class TerrainHeightmap {
     return elevation + micro * microWeight;
   }
 
+  _getLakesInNeighborhood(cx, cz) {
+    if (cx === this._lastLake3x3Cx && cz === this._lastLake3x3Cz) {
+      return this._lastLake3x3List;
+    }
+    const list = this._lastLake3x3List;
+    list.length = 0;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const lake = this._getCellLake(cx + dx, cz + dz);
+        if (lake.isLake) list.push(lake);
+      }
+    }
+    this._lastLake3x3Cx = cx;
+    this._lastLake3x3Cz = cz;
+    return list;
+  }
+
   /**
    * Deterministic cellular query for flat frozen alpine lake basins.
    * @param {number} x
@@ -492,24 +518,26 @@ export class TerrainHeightmap {
     let lakeElevation = 0.0;
     let isFrozenLake = false;
 
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        const lake = this._getCellLake(cx + dx, cz + dz);
-        if (!lake.isLake) continue;
+    const lakes = this._getLakesInNeighborhood(cx, cz);
+    for (let i = 0; i < lakes.length; i++) {
+      const lake = lakes[i];
+      const ddx = x - lake.x;
+      const ddz = z - lake.z;
+      const maxBound = lake.radius + lake.shoreWidth + 14.0;
+      if (ddx * ddx + ddz * ddz > maxBound * maxBound) continue;
 
-        const warp = Math.sin(x * 0.035 + z * 0.025) * 6.0 + Math.cos(x * 0.018 - z * 0.03) * 7.0;
-        const dist = Math.hypot(x - lake.x, z - lake.z) + warp;
+      const warp = Math.sin(x * 0.035 + z * 0.025) * 6.0 + Math.cos(x * 0.018 - z * 0.03) * 7.0;
+      const dist = Math.hypot(ddx, ddz) + warp;
 
-        if (dist < lake.radius + lake.shoreWidth) {
-          const factor = Math.max(0.0, Math.min(1.0, (lake.radius + lake.shoreWidth - dist) / lake.shoreWidth));
-          const depth = Math.max(0.0, Math.min(1.0, (lake.radius - dist) / lake.radius));
-          if (factor > maxFactor) {
-            maxFactor = factor;
-            maxDepth = depth;
-            lakeElevation = lake.elevation;
-            if (factor > 0.35) {
-              isFrozenLake = true;
-            }
+      if (dist < lake.radius + lake.shoreWidth) {
+        const factor = Math.max(0.0, Math.min(1.0, (lake.radius + lake.shoreWidth - dist) / lake.shoreWidth));
+        const depth = Math.max(0.0, Math.min(1.0, (lake.radius - dist) / lake.radius));
+        if (factor > maxFactor) {
+          maxFactor = factor;
+          maxDepth = depth;
+          lakeElevation = lake.elevation;
+          if (factor > 0.35) {
+            isFrozenLake = true;
           }
         }
       }
@@ -536,17 +564,19 @@ export class TerrainHeightmap {
     const cx = Math.floor(x / cellSize);
     const cz = Math.floor(z / cellSize);
 
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        const lake = this._getCellLake(cx + dx, cz + dz);
-        if (!lake.isLake) continue;
+    const lakes = this._getLakesInNeighborhood(cx, cz);
+    for (let i = 0; i < lakes.length; i++) {
+      const lake = lakes[i];
+      const ddx = x - lake.x;
+      const ddz = z - lake.z;
+      const maxBound = lake.radius + lake.shoreWidth + clearance + 14.0;
+      if (ddx * ddx + ddz * ddz > maxBound * maxBound) continue;
 
-        const warp = Math.sin(x * 0.035 + z * 0.025) * 6.0 + Math.cos(x * 0.018 - z * 0.03) * 7.0;
-        const dist = Math.hypot(x - lake.x, z - lake.z) + warp;
+      const warp = Math.sin(x * 0.035 + z * 0.025) * 6.0 + Math.cos(x * 0.018 - z * 0.03) * 7.0;
+      const dist = Math.hypot(ddx, ddz) + warp;
 
-        if (dist < lake.radius + lake.shoreWidth + clearance) {
-          return true;
-        }
+      if (dist < lake.radius + lake.shoreWidth + clearance) {
+        return true;
       }
     }
     return false;
